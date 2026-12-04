@@ -12,8 +12,10 @@ export class AiWorkerSupervisor {
 
   private resolvePythonExe(): string | null {
     const envDir = process.env.VB_AI_WORKER_DIR;
+    const localApp = process.env.LOCALAPPDATA || '';
     const candidates = [
       ...(envDir ? [path.resolve(envDir, '.venv/Scripts/python.exe')] : []),
+      ...(localApp ? [path.resolve(localApp, 'VocalBitch/ai-worker/.venv/Scripts/python.exe')] : []),
       path.resolve(process.cwd(), '../ai-worker/.venv/Scripts/python.exe'),
       path.resolve(process.cwd(), 'ai-worker/.venv/Scripts/python.exe'),
       path.resolve(__dirname, '../../../ai-worker/.venv/Scripts/python.exe'),
@@ -29,6 +31,7 @@ export class AiWorkerSupervisor {
     const envDir = process.env.VB_AI_WORKER_DIR;
     const candidates = [
       ...(envDir ? [path.resolve(envDir, 'src')] : []),
+      path.resolve(process.resourcesPath || '', 'ai-worker/src'),
       path.resolve(process.cwd(), '../ai-worker/src'),
       path.resolve(process.cwd(), 'ai-worker/src'),
       path.resolve(__dirname, '../../../ai-worker/src'),

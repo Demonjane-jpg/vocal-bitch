@@ -1,7 +1,7 @@
 {
   "name": "vocal-bitch-studio",
   "productName": "Vocal Bitch",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "author": "Vocal Bitch",
   "description": "Vocal Bitch — Singer-first modular music production studio",
   "main": "out/main/index.js",

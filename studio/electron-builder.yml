@@ -8,6 +8,12 @@ files:
 extraResources:
   - from: ../engine/build/Release/vb-engine.exe
     to: vb-engine.exe
+  - from: ../ai-worker/src
+    to: ai-worker/src
+    filter:
+      - "**/*"
+      - "!**/__pycache__/**"
+      - "!**/*.pyc"
 win:
   target:
     - target: portable
