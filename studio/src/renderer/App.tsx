@@ -67,8 +67,8 @@ export const App: React.FC = () => {
       }
     );
 
-    workspaceStore.setBroadcastHandler((workspace, themeId, graphicsProfile) => {
-      void window.vbApi?.broadcastStateUpdate({ workspace, themeId, graphicsProfile });
+    workspaceStore.setBroadcastHandler((workspace, themeId, graphicsProfile, customThemes) => {
+      void window.vbApi?.broadcastStateUpdate({ workspace, themeId, graphicsProfile, customThemes });
     });
 
     if (!window.vbApi) return;
@@ -79,13 +79,23 @@ export const App: React.FC = () => {
         projectStore.applyRemoteState(shared.project, shared.projectDir, shared.isDirty);
       }
       if (shared.workspace) {
-        workspaceStore.applyRemoteState(shared.workspace, shared.themeId, shared.graphicsProfile);
+        workspaceStore.applyRemoteState(
+          shared.workspace,
+          shared.themeId,
+          shared.graphicsProfile,
+          shared.customThemes
+        );
       }
     });
 
     const unsubShared = window.vbApi.onSharedStateUpdate((shared) => {
       projectStore.applyRemoteState(shared.project, shared.projectDir, shared.isDirty);
-      workspaceStore.applyRemoteState(shared.workspace, shared.themeId, shared.graphicsProfile);
+      workspaceStore.applyRemoteState(
+        shared.workspace,
+        shared.themeId,
+        shared.graphicsProfile,
+        shared.customThemes
+      );
     });
     const unsubTelemetry = window.vbApi.onTelemetry((t) => telemetryStore.update(t));
     const unsubClosed = window.vbApi.onDetachedWindowClosed((winId) => {

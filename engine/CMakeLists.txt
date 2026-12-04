@@ -20,6 +20,10 @@ add_library(vb_engine_core STATIC
     src/dsp/AlgorithmicReverb.cpp
     src/dsp/SpectralNoiseReducer.cpp
     src/dsp/TrackEffectsChain.cpp
+    src/pitch/PitchDetector.cpp
+    src/pitch/VocalPitchProcessor.cpp
+    src/pitch/VocalTimeStretcher.cpp
+    src/pitch/VocalHarmonyEngine.cpp
     src/io/WavIO.cpp
     src/io/CrashSafeRecorder.cpp
     src/io/WaveformCache.cpp
@@ -81,6 +85,7 @@ add_executable(vb_engine_tests
     tests/test_wav_and_recorder.cpp
     tests/test_device_enum.cpp
     tests/test_dsp_effects.cpp
+    tests/test_pitch_and_harmony.cpp
 )
 target_link_libraries(vb_engine_tests PRIVATE vb_engine_core Catch2::Catch2WithMain)
 if (MSVC)

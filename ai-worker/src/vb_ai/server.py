@@ -17,6 +17,11 @@ from .downloader import remove_installed_model, start_model_download
 from .hardware import probe_hardware
 from .job_queue import JobQueue
 from .model_manager import ModelManager
+from .voice_profiles import (
+    SYNTHETIC_VOCALISTS,
+    VoiceProfileManager,
+    submit_voice_conversion,
+)
 
 
 class DownloadBody(BaseModel):
@@ -39,9 +44,34 @@ class SongGenerateBody(BaseModel):
     acknowledge_non_commercial: bool = False
 
 
-def create_app(expected_token: str, model_manager: ModelManager | None = None) -> FastAPI:
-    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.2.0")
+class VoiceProfileCreateBody(BaseModel):
+    name: str
+    style_variant: str = "natural"
+    consent_confirmed: bool = False
+    owner_declaration: str = ""
+    reference_wav_path: Optional[str] = None
+    tags: Optional[list[str]] = None
+
+
+class AnalyzeReferenceBody(BaseModel):
+    wav_path: str
+
+
+class VoiceConvertBody(BaseModel):
+    source_wav_path: str
+    target_id: str
+    model_id: str = "seed-vc-singing"
+    pitch_shift_semitones: int = 0
+
+
+def create_app(
+    expected_token: str,
+    model_manager: ModelManager | None = None,
+    profile_manager: VoiceProfileManager | None = None,
+) -> FastAPI:
+    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.3.0")
     mgr = model_manager or ModelManager()
+    profiles = profile_manager or VoiceProfileManager()
     jobs = JobQueue()
 
     def require_auth(authorization: Optional[str] = Header(default=None)) -> None:
@@ -50,7 +80,7 @@ def create_app(expected_token: str, model_manager: ModelManager | None = None) -
 
     @app.get("/health")
     def health(_: None = Depends(require_auth)) -> dict:
-        return {"ok": True, "version": "0.2.0"}
+        return {"ok": True, "version": "0.3.0"}
 
     @app.get("/hardware")
     def hardware(_: None = Depends(require_auth)) -> dict:
@@ -115,6 +145,72 @@ def create_app(expected_token: str, model_manager: ModelManager | None = None) -
     def cancel_job(job_id: str, _: None = Depends(require_auth)) -> dict:
         return {"cancelled": jobs.cancel(job_id)}
 
+    @app.get("/voice-profiles")
+    def list_voice_profiles(_: None = Depends(require_auth)) -> dict:
+        return {
+            "profiles_dir": str(profiles.profiles_dir),
+            "profiles": profiles.list_profiles(),
+        }
+
+    @app.post("/voice-profiles")
+    def create_voice_profile(body: VoiceProfileCreateBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            created = profiles.create_profile(
+                name=body.name,
+                style_variant=body.style_variant,
+                consent_confirmed=body.consent_confirmed,
+                owner_declaration=body.owner_declaration,
+                reference_wav_path=body.reference_wav_path,
+                tags=body.tags,
+            )
+            return {"profile": created}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/voice-profiles/{profile_id}")
+    def delete_voice_profile(profile_id: str, _: None = Depends(require_auth)) -> dict:
+        removed = profiles.delete_profile(profile_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Voice profile not found")
+        return {"removed": True}
+
+    @app.post("/voice-profiles/{profile_id}/analyze-reference")
+    def analyze_voice_reference(
+        profile_id: str, body: AnalyzeReferenceBody, _: None = Depends(require_auth)
+    ) -> dict:
+        try:
+            updated = profiles.attach_reference_analysis(profile_id, body.wav_path)
+            return {"profile": updated}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/synthetic-vocalists")
+    def list_synthetic_vocalists(_: None = Depends(require_auth)) -> dict:
+        return {"vocalists": SYNTHETIC_VOCALISTS}
+
+    @app.post("/voice-profiles/convert")
+    def convert_voice(body: VoiceConvertBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return submit_voice_conversion(
+                mgr=mgr,
+                jobs=jobs,
+                profile_mgr=profiles,
+                source_wav_path=body.source_wav_path,
+                target_id=body.target_id,
+                model_id=body.model_id,
+                pitch_shift_semitones=body.pitch_shift_semitones,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     return app
 
 
@@ -126,7 +222,7 @@ def main() -> None:
     sock.close()
 
     app = create_app(token)
-    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.2.0"}), flush=True)
+    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.3.0"}), flush=True)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 

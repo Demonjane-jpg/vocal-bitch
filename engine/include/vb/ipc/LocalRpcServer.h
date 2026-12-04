@@ -30,6 +30,7 @@ public:
 
 private:
     std::string handleRequestLine(const std::string& line);
+    std::string handleVocalRpc(const std::string& method, const std::string& paramsJson, const std::string& idJson);
     std::string generateSessionToken();
 
     AudioEngine& engine_;

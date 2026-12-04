@@ -4,11 +4,13 @@ import type {
   DockDropZone,
   GraphicsPerfProfile,
   PartialRestoreMode,
+  ShortcutBinding,
   WidgetComplexity,
   WidgetTypeId,
   WorkspaceLayoutState,
   WorkspacePresetFile
 } from '../../shared/workspaceTypes';
+import type { ThemeTokens } from '../../shared/themeTypes';
 import {
   BUILTIN_WORKSPACE_PRESETS,
   buildAllInOneLayout
@@ -33,9 +35,39 @@ import { applyThemeToDocument, getThemeById } from '../theme/themes';
 
 const MAX_LAYOUT_UNDO = 60;
 
+export const DEFAULT_SHORTCUTS: ShortcutBinding[] = [
+  { id: 'play_pause', label: 'Play / Pause', keys: 'Space' },
+  { id: 'command_palette', label: 'Command Palette', keys: 'Ctrl+K' },
+  { id: 'project_undo', label: 'Undo Project Edit', keys: 'Ctrl+Z' },
+  { id: 'project_redo', label: 'Redo Project Edit', keys: 'Ctrl+Y' },
+  { id: 'layout_undo', label: 'Undo Layout Change', keys: 'Ctrl+Alt+Z' },
+  { id: 'layout_redo', label: 'Redo Layout Change', keys: 'Ctrl+Alt+Y' },
+  { id: 'exit_maximize', label: 'Restore Maximized Widget', keys: 'Escape' }
+];
+
+export function findShortcutConflicts(bindings: ShortcutBinding[]): string[] {
+  const seen = new Map<string, string[]>();
+  for (const b of bindings) {
+    const norm = b.keys.trim().toLowerCase();
+    if (!norm) continue;
+    const arr = seen.get(norm) ?? [];
+    arr.push(b.label);
+    seen.set(norm, arr);
+  }
+  const conflicts: string[] = [];
+  for (const [k, labels] of seen.entries()) {
+    if (labels.length > 1) {
+      conflicts.push(`${k}: ${labels.join(' & ')}`);
+    }
+  }
+  return conflicts;
+}
+
 export interface WorkspaceSnapshot {
   layout: WorkspaceLayoutState;
   themeId: string;
+  customThemes: ThemeTokens[];
+  shortcuts: ShortcutBinding[];
   graphicsProfile: GraphicsPerfProfile;
   background: BackgroundCustomization;
   isRecordingActive: boolean;
@@ -48,6 +80,8 @@ type WorkspaceListener = (snap: WorkspaceSnapshot) => void;
 export class WorkspaceStore {
   private layout: WorkspaceLayoutState;
   private themeId = 'iridescent_glass';
+  private customThemes: ThemeTokens[] = [];
+  private shortcuts: ShortcutBinding[] = [...DEFAULT_SHORTCUTS];
   private graphicsProfile: GraphicsPerfProfile = 'balanced';
   private background: BackgroundCustomization = {
     mode: 'theme',
@@ -59,15 +93,16 @@ export class WorkspaceStore {
   private undoStack: WorkspaceLayoutState[] = [];
   private redoStack: WorkspaceLayoutState[] = [];
   private listeners = new Set<WorkspaceListener>();
-  private broadcastHandler: ((layout: WorkspaceLayoutState, themeId: string, gp: GraphicsPerfProfile) => void) | null =
-    null;
+  private broadcastHandler:
+    | ((layout: WorkspaceLayoutState, themeId: string, gp: GraphicsPerfProfile, customThemes: ThemeTokens[]) => void)
+    | null = null;
 
   constructor(initial?: WorkspaceLayoutState) {
     this.layout = initial ?? buildAllInOneLayout();
   }
 
   public setBroadcastHandler(
-    cb: (layout: WorkspaceLayoutState, themeId: string, gp: GraphicsPerfProfile) => void
+    cb: (layout: WorkspaceLayoutState, themeId: string, gp: GraphicsPerfProfile, customThemes: ThemeTokens[]) => void
   ): void {
     this.broadcastHandler = cb;
   }
@@ -76,6 +111,8 @@ export class WorkspaceStore {
     return {
       layout: this.layout,
       themeId: this.themeId,
+      customThemes: this.customThemes,
+      shortcuts: this.shortcuts,
       graphicsProfile: this.graphicsProfile,
       background: this.background,
       isRecordingActive: this.isRecordingActive,
@@ -90,7 +127,7 @@ export class WorkspaceStore {
   }
 
   public syncDomTheme(): void {
-    const theme = getThemeById(this.themeId);
+    const theme = getThemeById(this.themeId, this.customThemes);
     const effectiveTheme =
       this.background.mode === 'solid'
         ? { ...theme, appBgGradient: this.background.customColor }
@@ -118,17 +155,21 @@ export class WorkspaceStore {
     const snap = this.getSnapshot();
     for (const cb of this.listeners) cb(snap);
     if (broadcast && this.broadcastHandler) {
-      this.broadcastHandler(this.layout, this.themeId, this.graphicsProfile);
+      this.broadcastHandler(this.layout, this.themeId, this.graphicsProfile, this.customThemes);
     }
   }
 
   public applyRemoteState(
     layout: WorkspaceLayoutState,
     themeId: string,
-    graphicsProfile: GraphicsPerfProfile
+    graphicsProfile: GraphicsPerfProfile,
+    customThemes?: ThemeTokens[]
   ): void {
     if (layout && layout.mainRoot) {
       this.layout = layout;
+    }
+    if (customThemes) {
+      this.customThemes = customThemes;
     }
     this.themeId = themeId || this.themeId;
     this.graphicsProfile = graphicsProfile || this.graphicsProfile;
@@ -228,6 +269,33 @@ export class WorkspaceStore {
   public setBackground(bg: Partial<BackgroundCustomization>): void {
     this.background = { ...this.background, ...bg };
     this.emit(true);
+  }
+
+  public saveCustomTheme(theme: ThemeTokens): void {
+    const idx = this.customThemes.findIndex((t) => t.id === theme.id);
+    if (idx >= 0) {
+      this.customThemes = this.customThemes.map((t) => (t.id === theme.id ? theme : t));
+    } else {
+      this.customThemes = [...this.customThemes, theme];
+    }
+    this.themeId = theme.id;
+    this.emit(true);
+  }
+
+  public deleteCustomTheme(themeId: string): void {
+    this.customThemes = this.customThemes.filter((t) => t.id !== themeId);
+    if (this.themeId === themeId) this.themeId = 'iridescent_glass';
+    this.emit(true);
+  }
+
+  public updateShortcut(id: string, keys: string): void {
+    this.shortcuts = this.shortcuts.map((s) => (s.id === id ? { ...s, keys } : s));
+    this.emit(false);
+  }
+
+  public resetShortcuts(): void {
+    this.shortcuts = [...DEFAULT_SHORTCUTS];
+    this.emit(false);
   }
 
   public restoreDefaultWorkspace(): void {

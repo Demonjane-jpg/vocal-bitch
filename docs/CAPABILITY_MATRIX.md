@@ -11,9 +11,9 @@
 | Simple & Advanced Text-to-Song Generation | Suno v6 | Partially implemented | Stage 2 (`AiGenerateWidget`, `ModelManagerWidget`, `downloader.py`, `music_router.py` with license gate & honest uninstalled check; requires downloading local weights) |
 | Full-Length & Extended Song Composition (4–8+ min) | Suno v6 | Planned | Stage 4 (Milestone D) |
 | AI Lyric Generation & Melody-Aware Writing | Suno v6 | Partially implemented | Stage 2 (`LyricsWidget` + `lyric_tools.py` syllable/tag/repetition/rhyme tools verified; local LLM prose generator Stage 3–5) |
-| Personalized Singing Voice from Short Samples (10–30s) | Custom Voices | Planned | Stage 3 (Milestone C — Seed-VC / SoulX-Singer-SVC + RVC/LoRA) |
-| Personalized Extreme / Harsh / Metal Vocals | Partial | Planned | Stage 3 (Milestone C) |
-| Synthetic Vocalist Library & Persistent Personas | Custom Voices | Planned | Stage 3–5 (Milestone C/E) |
+| Personalized Singing Voice from Short Samples (10–30s) | Custom Voices | Partially implemented | Stage 3 (`VoiceProfileManager` w/ consent gate, real `soundfile`/`numpy` F0/SNR acoustic analyzer, `VoiceProfileWidget`, `seed-vc-singing` model catalog entry); neural inference runtime Stage 4/6 |
+| Personalized Extreme / Harsh / Metal Vocals | Partial | Partially implemented | Stage 3 (`metal_harsh` profile variant & extreme/fry/false-cord synthetic characters verified; neural inference Stage 4/6) |
+| Synthetic Vocalist Library & Persistent Personas | Custom Voices | Implemented with documented limitations | Stage 3 (12 clean + extreme characters & consent-gated persistent local JSON personas verified in `pytest` & E2E; neural Seed-VC conversion awaits model weights) |
 | Vocal Snippet / Humming / Spoken Idea to Song | Audio Input | Planned | Stage 3–4 (Milestone C/D) |
 | Generative Accompaniment & Instrumental/Vocal Overdubs | Suno Studio 2.0 | Planned | Stage 4 (Milestone D) |
 | Song Extension, Continuation & Section Inpainting | Suno Studio 2.0 | Planned | Stage 4 (Milestone D) |

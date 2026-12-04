@@ -209,6 +209,151 @@ DenoiseResult AudioEngine::denoiseWavFile(
     return res;
 }
 
+bool AudioEngine::analyzeSourcePitch(const std::string& sourceId, PitchAnalysisResult& out, std::string& errorOut) {
+    std::shared_ptr<const AudioBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        const auto it = sources_.find(sourceId);
+        if (it == sources_.end() || !it->second.buffer) {
+            errorOut = "Source not loaded: " + sourceId;
+            return false;
+        }
+        buf = it->second.buffer;
+    }
+    out = PitchDetector::analyzePitch(*buf);
+    return true;
+}
+
+bool AudioEngine::renderPitchCorrectedWav(
+    const std::string& sourceId,
+    const std::string& outputPath,
+    const PitchCorrectionConfig& cfg,
+    size_t& framesOut,
+    std::string& errorOut
+) {
+    std::shared_ptr<const AudioBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        const auto it = sources_.find(sourceId);
+        if (it == sources_.end() || !it->second.buffer) {
+            errorOut = "Source not loaded: " + sourceId;
+            return false;
+        }
+        buf = it->second.buffer;
+    }
+    const auto analysis = PitchDetector::analyzePitch(*buf);
+    const AudioBuffer rendered = VocalPitchProcessor::renderPitchCorrected(*buf, analysis, cfg);
+    const auto wr = writeWavFile(outputPath, rendered, BitDepth::Int24, false);
+    if (!wr.ok) {
+        errorOut = wr.errorMessage;
+        return false;
+    }
+    framesOut = rendered.frameCount;
+    return true;
+}
+
+bool AudioEngine::timeStretchWav(
+    const std::string& sourceId,
+    const std::string& outputPath,
+    double stretchRatio,
+    bool preservePitch,
+    size_t& framesOut,
+    std::string& errorOut
+) {
+    std::shared_ptr<const AudioBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        const auto it = sources_.find(sourceId);
+        if (it == sources_.end() || !it->second.buffer) {
+            errorOut = "Source not loaded: " + sourceId;
+            return false;
+        }
+        buf = it->second.buffer;
+    }
+    const AudioBuffer stretched = VocalTimeStretcher::timeStretch(*buf, stretchRatio, preservePitch);
+    const auto wr = writeWavFile(outputPath, stretched, BitDepth::Int24, false);
+    if (!wr.ok) {
+        errorOut = wr.errorMessage;
+        return false;
+    }
+    framesOut = stretched.frameCount;
+    return true;
+}
+
+bool AudioEngine::alignSourceToReferenceWav(
+    const std::string& targetSourceId,
+    const std::string& referenceSourceId,
+    const std::string& outputPath,
+    double& shiftMsOut,
+    size_t& framesOut,
+    std::string& errorOut
+) {
+    std::shared_ptr<const AudioBuffer> tgt, ref;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        const auto itT = sources_.find(targetSourceId);
+        const auto itR = sources_.find(referenceSourceId);
+        if (itT == sources_.end() || !itT->second.buffer || itR == sources_.end() || !itR->second.buffer) {
+            errorOut = "Target or reference source not loaded.";
+            return false;
+        }
+        tgt = itT->second.buffer;
+        ref = itR->second.buffer;
+    }
+    const auto aligned = VocalTimeStretcher::alignVocalToReference(*tgt, *ref);
+    if (!aligned.ok) {
+        errorOut = "Vocal timing alignment failed.";
+        return false;
+    }
+    const auto wr = writeWavFile(outputPath, aligned.alignedBuffer, BitDepth::Int24, false);
+    if (!wr.ok) {
+        errorOut = wr.errorMessage;
+        return false;
+    }
+    shiftMsOut = aligned.estimatedGlobalShiftMs;
+    framesOut = aligned.alignedBuffer.frameCount;
+    return true;
+}
+
+bool AudioEngine::generateHarmonyWav(
+    const std::string& sourceId,
+    const std::string& outputPath,
+    const std::string& mode,
+    const std::vector<HarmonyVoiceConfig>& voices,
+    float spread,
+    float humanize,
+    int choirCount,
+    size_t& framesOut,
+    std::string& errorOut
+) {
+    std::shared_ptr<const AudioBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        const auto it = sources_.find(sourceId);
+        if (it == sources_.end() || !it->second.buffer) {
+            errorOut = "Source not loaded: " + sourceId;
+            return false;
+        }
+        buf = it->second.buffer;
+    }
+    const auto analysis = PitchDetector::analyzePitch(*buf);
+    AudioBuffer rendered;
+    if (mode == "doubler") {
+        rendered = VocalHarmonyEngine::generateStereoDoubler(*buf, analysis, spread, humanize);
+    } else if (mode == "choir") {
+        rendered = VocalHarmonyEngine::generateChoirEnsemble(*buf, analysis, choirCount, spread);
+    } else {
+        rendered = VocalHarmonyEngine::generateMultiHarmonyMix(*buf, analysis, voices);
+    }
+    const auto wr = writeWavFile(outputPath, rendered, BitDepth::Int24, false);
+    if (!wr.ok) {
+        errorOut = wr.errorMessage;
+        return false;
+    }
+    framesOut = rendered.frameCount;
+    return true;
+}
+
 void AudioEngine::updateProjectGraph(
     uint32_t sampleRate,
     double tempoBpm,

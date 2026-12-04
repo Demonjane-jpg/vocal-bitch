@@ -3,6 +3,10 @@
 #include "vb/core/Telemetry.h"
 #include "vb/dsp/SpectralNoiseReducer.h"
 #include "vb/hal/AudioDeviceManager.h"
+#include "vb/pitch/PitchDetector.h"
+#include "vb/pitch/VocalHarmonyEngine.h"
+#include "vb/pitch/VocalPitchProcessor.h"
+#include "vb/pitch/VocalTimeStretcher.h"
 #include "vb/io/CrashSafeRecorder.h"
 #include "vb/io/WaveformCache.h"
 #include "vb/timeline/TimelineModel.h"
@@ -71,6 +75,43 @@ public:
         int64_t noiseEndSample,
         float strength,
         float floorDb,
+        std::string& errorOut
+    );
+
+    // Stage 3 Vocal Pitch, Timing & Harmony Operations (non-destructive)
+    bool analyzeSourcePitch(const std::string& sourceId, PitchAnalysisResult& out, std::string& errorOut);
+    bool renderPitchCorrectedWav(
+        const std::string& sourceId,
+        const std::string& outputPath,
+        const PitchCorrectionConfig& cfg,
+        size_t& framesOut,
+        std::string& errorOut
+    );
+    bool timeStretchWav(
+        const std::string& sourceId,
+        const std::string& outputPath,
+        double stretchRatio,
+        bool preservePitch,
+        size_t& framesOut,
+        std::string& errorOut
+    );
+    bool alignSourceToReferenceWav(
+        const std::string& targetSourceId,
+        const std::string& referenceSourceId,
+        const std::string& outputPath,
+        double& shiftMsOut,
+        size_t& framesOut,
+        std::string& errorOut
+    );
+    bool generateHarmonyWav(
+        const std::string& sourceId,
+        const std::string& outputPath,
+        const std::string& mode,
+        const std::vector<HarmonyVoiceConfig>& voices,
+        float spread,
+        float humanize,
+        int choirCount,
+        size_t& framesOut,
         std::string& errorOut
     );
 

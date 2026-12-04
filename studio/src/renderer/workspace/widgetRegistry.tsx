@@ -2,6 +2,8 @@ import React from 'react';
 import {
   Activity,
   AudioWaveform,
+  BookOpen,
+  Brush,
   Cpu,
   Download,
   FileText,
@@ -10,10 +12,13 @@ import {
   Layers,
   LayoutGrid,
   Mic,
+  Music,
   Palette,
   Play,
   Sliders,
   Sparkles,
+  UserCheck,
+  Users,
   Wand2
 } from 'lucide-react';
 import type { WidgetComplexity, WidgetTypeId } from '../../shared/workspaceTypes';
@@ -27,6 +32,11 @@ import { TakeCompWidget } from '../widgets/TakeCompWidget';
 import { LyricsWidget } from '../widgets/LyricsWidget';
 import { AiGenerateWidget } from '../widgets/AiGenerateWidget';
 import { ModelManagerWidget } from '../widgets/ModelManagerWidget';
+import { PitchEditorWidget } from '../widgets/PitchEditorWidget';
+import { HarmonyDoublerWidget } from '../widgets/HarmonyDoublerWidget';
+import { ThemeCreatorWidget } from '../widgets/ThemeCreatorWidget';
+import { ShortcutsAndGuideWidget } from '../widgets/ShortcutsAndGuideWidget';
+import { VoiceProfileWidget } from '../widgets/VoiceProfileWidget';
 import { AudioDeviceWidget } from '../widgets/AudioDeviceWidget';
 import { ExportWidget } from '../widgets/ExportWidget';
 import { WidgetLibraryWidget } from '../widgets/WidgetLibraryWidget';
@@ -200,6 +210,56 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
     allowMultiple: false,
     defaultComplexity: 'standard',
     render: (p) => <SystemMonitorWidget {...p} />
+  },
+  pitch_editor: {
+    type: 'pitch_editor',
+    title: 'Pitch & Vibrato Editor',
+    category: 'Editing',
+    description: 'Interactive F0 note lane, key/scale correction, vibrato depth, and formant preservation.',
+    icon: <Music size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <PitchEditorWidget {...p} />
+  },
+  harmony_doubler: {
+    type: 'harmony_doubler',
+    title: 'Harmony, Doubler & Timing',
+    category: 'Editing',
+    description: 'Scale-aware harmonies, stereo vocal doublers, choir ensemble, and phase-vocoder time stretch.',
+    icon: <Users size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <HarmonyDoublerWidget {...p} />
+  },
+  voice_profiles: {
+    type: 'voice_profiles',
+    title: 'AI Voice Profiles',
+    category: 'Technical',
+    description: 'Authorized personal vocal profiles, acoustic F0 profiling, and synthetic vocalists.',
+    icon: <UserCheck size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <VoiceProfileWidget {...p} />
+  },
+  theme_creator: {
+    type: 'theme_creator',
+    title: 'Theme Creator',
+    category: 'Workspace',
+    description: 'Design, contrast-check (WCAG), save, and apply custom studio themes.',
+    icon: <Brush size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <ThemeCreatorWidget {...p} />
+  },
+  shortcuts_guide: {
+    type: 'shortcuts_guide',
+    title: 'Shortcuts & Audio Guide',
+    category: 'Workspace',
+    description: 'Customizable keybindings with conflict detection and beginner vocal production glossary.',
+    icon: <BookOpen size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <ShortcutsAndGuideWidget {...p} />
   }
 };
 

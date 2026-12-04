@@ -402,8 +402,41 @@ export const BUILTIN_THEMES: ThemeTokens[] = [
   ACCESSIBILITY_THEME
 ];
 
-export function getThemeById(themeId: string): ThemeTokens {
-  return BUILTIN_THEMES.find((t) => t.id === themeId) ?? IRIDESCENT_GLASS_THEME;
+export function getThemeById(themeId: string, customThemes: ThemeTokens[] = []): ThemeTokens {
+  return (
+    customThemes.find((t) => t.id === themeId) ??
+    BUILTIN_THEMES.find((t) => t.id === themeId) ??
+    IRIDESCENT_GLASS_THEME
+  );
+}
+
+function hexToRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16)
+  ];
+}
+
+function relLuminance([r, g, b]: [number, number, number]): number {
+  const toLin = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+}
+
+export function computeContrastRatio(hexA: string, hexB: string): number | null {
+  const a = hexToRgb(hexA);
+  const b = hexToRgb(hexB);
+  if (!a || !b) return null;
+  const la = relLuminance(a);
+  const lb = relLuminance(b);
+  const lighter = Math.max(la, lb);
+  const darker = Math.min(la, lb);
+  return Number(((lighter + 0.05) / (darker + 0.05)).toFixed(2));
 }
 
 export function resolveWidgetThemeStyle(

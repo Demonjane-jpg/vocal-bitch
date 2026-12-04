@@ -236,6 +236,147 @@ void LocalRpcServer::runUntilShutdown() {
 #endif
 }
 
+std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std::string& paramsJson, const std::string& idJson) {
+    const json id = json::parse(idJson);
+    const json params = json::parse(paramsJson);
+    auto okResp = [&](const json& res) {
+        return json({{"id", id}, {"ok", true}, {"result", res}}).dump();
+    };
+    auto errResp = [&](const std::string& code, const std::string& msg) {
+        return json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}).dump();
+    };
+
+    if (method == "vocal.analyzePitch") {
+        const std::string sourceId = params.value("sourceId", "");
+        PitchAnalysisResult analysis;
+        std::string err;
+        if (!engine_.analyzeSourcePitch(sourceId, analysis, err)) {
+            return errResp("pitch_analysis_error", err);
+        }
+        json notes = json::array();
+        for (const auto& n : analysis.notes) {
+            notes.push_back({
+                {"id", n.id},
+                {"startSample", n.startSample},
+                {"endSample", n.endSample},
+                {"meanMidiNote", n.meanMidiNote},
+                {"pitchDriftCents", n.pitchDriftCents},
+                {"vibratoRateHz", n.vibratoRateHz},
+                {"vibratoDepthCents", n.vibratoDepthCents},
+                {"confidence", n.confidence}
+            });
+        }
+        json curve = json::array();
+        const size_t step = std::max<size_t>(1, analysis.frames.size() / 600);
+        for (size_t i = 0; i < analysis.frames.size(); i += step) {
+            const auto& f = analysis.frames[i];
+            curve.push_back({
+                {"samplePos", f.samplePos},
+                {"freqHz", f.freqHz},
+                {"midiNote", f.midiNote},
+                {"confidence", f.confidence},
+                {"voiced", f.voiced}
+            });
+        }
+        return okResp({
+            {"sampleRate", analysis.sampleRate},
+            {"detectedKeyRoot", analysis.detectedKeyRoot},
+            {"detectedIsMinor", analysis.detectedIsMinor},
+            {"notes", notes},
+            {"pitchCurve", curve}
+        });
+    }
+    if (method == "vocal.renderPitchCorrection") {
+        const std::string sourceId = params.value("sourceId", "");
+        const std::string outputPath = params.value("outputPath", "");
+        const json cfgJ = params.contains("config") && params["config"].is_object() ? params["config"] : json::object();
+        PitchCorrectionConfig cfg;
+        cfg.keyRoot = cfgJ.value("keyRoot", 0);
+        cfg.scaleMask = static_cast<uint16_t>(cfgJ.value("scaleMask", static_cast<int>(scale_masks::kChromatic)));
+        cfg.strength = cfgJ.value("strength", 0.85f);
+        cfg.retuneSpeedMs = cfgJ.value("retuneSpeedMs", 25.0f);
+        cfg.humanize = cfgJ.value("humanize", 0.25f);
+        cfg.formantShiftSemitones = cfgJ.value("formantShiftSemitones", 0.0f);
+        cfg.preserveFormants = cfgJ.value("preserveFormants", true);
+        cfg.vibratoScale = cfgJ.value("vibratoScale", 1.0f);
+        if (cfgJ.contains("noteEdits") && cfgJ["noteEdits"].is_array()) {
+            for (const auto& ej : cfgJ["noteEdits"]) {
+                NoteEditOverride ed;
+                ed.noteId = ej.value("noteId", 0u);
+                ed.pitchShiftSemitones = ej.value("pitchShiftSemitones", 0.0f);
+                ed.fineCents = ej.value("fineCents", 0.0f);
+                ed.vibratoDepthScale = ej.value("vibratoDepthScale", 1.0f);
+                ed.formantShiftSemitones = ej.value("formantShiftSemitones", 0.0f);
+                ed.bypass = ej.value("bypass", false);
+                cfg.noteEdits.push_back(ed);
+            }
+        }
+        size_t framesOut = 0;
+        std::string err;
+        if (!engine_.renderPitchCorrectedWav(sourceId, outputPath, cfg, framesOut, err)) {
+            return errResp("pitch_render_error", err);
+        }
+        return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
+    }
+    if (method == "vocal.timeStretch") {
+        const std::string sourceId = params.value("sourceId", "");
+        const std::string outputPath = params.value("outputPath", "");
+        const double ratio = params.value("stretchRatio", 1.0);
+        const bool preservePitch = params.value("preservePitch", true);
+        size_t framesOut = 0;
+        std::string err;
+        if (!engine_.timeStretchWav(sourceId, outputPath, ratio, preservePitch, framesOut, err)) {
+            return errResp("timestretch_error", err);
+        }
+        return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
+    }
+    if (method == "vocal.alignToReference") {
+        const std::string tgt = params.value("targetSourceId", "");
+        const std::string ref = params.value("referenceSourceId", "");
+        const std::string out = params.value("outputPath", "");
+        double shiftMs = 0.0;
+        size_t framesOut = 0;
+        std::string err;
+        if (!engine_.alignSourceToReferenceWav(tgt, ref, out, shiftMs, framesOut, err)) {
+            return errResp("align_error", err);
+        }
+        return okResp({{"outputPath", out}, {"frameCount", framesOut}, {"estimatedShiftMs", shiftMs}});
+    }
+    if (method == "vocal.generateHarmony") {
+        const std::string sourceId = params.value("sourceId", "");
+        const std::string outputPath = params.value("outputPath", "");
+        const std::string mode = params.value("mode", "harmony");
+        const float spread = params.value("spread", 0.85f);
+        const float humanize = params.value("humanize", 0.6f);
+        const int choirCount = params.value("choirCount", 6);
+        const int keyRoot = params.value("keyRoot", 0);
+        const uint16_t scaleMask = static_cast<uint16_t>(params.value("scaleMask", static_cast<int>(scale_masks::kMajor)));
+        std::vector<HarmonyVoiceConfig> voices;
+        if (params.contains("voices") && params["voices"].is_array()) {
+            for (const auto& vj : params["voices"]) {
+                HarmonyVoiceConfig hv;
+                hv.intervalSemitones = vj.value("intervalSemitones", 4);
+                hv.scaleAware = vj.value("scaleAware", true);
+                hv.keyRoot = vj.value("keyRoot", keyRoot);
+                hv.scaleMask = static_cast<uint16_t>(vj.value("scaleMask", static_cast<int>(scaleMask)));
+                hv.gainDb = vj.value("gainDb", -4.0f);
+                hv.pan = vj.value("pan", 0.0f);
+                hv.timingOffsetMs = vj.value("timingOffsetMs", 12.0f);
+                hv.detuneCents = vj.value("detuneCents", 6.0f);
+                hv.formantShiftSemitones = vj.value("formantShiftSemitones", 0.35f);
+                voices.push_back(hv);
+            }
+        }
+        size_t framesOut = 0;
+        std::string err;
+        if (!engine_.generateHarmonyWav(sourceId, outputPath, mode, voices, spread, humanize, choirCount, framesOut, err)) {
+            return errResp("harmony_error", err);
+        }
+        return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
+    }
+    return errResp("unknown_method", "Unknown vocal RPC method: " + method);
+}
+
 std::string LocalRpcServer::handleRequestLine(const std::string& line) {
     json req;
     try {
@@ -583,6 +724,9 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
                 {"outputNoiseFloorDb", res.estimatedOutputNoiseFloorDb},
                 {"snrImprovementDb", res.estimatedSnrImprovementDb}
             });
+        }
+        if (method.rfind("vocal.", 0) == 0) {
+            return handleVocalRpc(method, params.dump(), id.dump());
         }
         return errResp("unknown_method", "Unknown RPC method: " + method);
     } catch (const std::exception& e) {

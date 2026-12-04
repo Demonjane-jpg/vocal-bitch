@@ -150,6 +150,22 @@ MILESTONE_A_CATALOG: List[ModelEntry] = [
         local_subdir="bs-roformer",
         expected_marker_files=[],
     ),
+    ModelEntry(
+        id="seed-vc-singing",
+        name="Seed-VC Zero-Shot Singing Voice Conversion",
+        family="Seed-VC",
+        repo_id="Plachtaa/Seed-VC",
+        capabilities=["voice_conversion", "singing_voice_conversion"],
+        code_license="MIT",
+        weight_license="MIT",
+        commercial_use_allowed=True,
+        license_note="Permissive MIT license; requires explicit vocal-owner consent before cloning or conversion.",
+        min_vram_gb=6.0,
+        recommended_vram_gb=12.0,
+        estimated_disk_gb=2.4,
+        local_subdir="seed-vc-singing",
+        expected_marker_files=["config.yml", "model.pth"],
+    ),
 ]
 
 

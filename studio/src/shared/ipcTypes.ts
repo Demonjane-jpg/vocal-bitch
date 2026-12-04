@@ -1,4 +1,5 @@
 import type { ProjectData } from './projectTypes';
+import type { ThemeTokens } from './themeTypes';
 import type { DetachedWindowState, GraphicsPerfProfile, WorkspaceLayoutState, WorkspacePresetFile } from './workspaceTypes';
 
 export type AudioApiType = 'wasapi_shared' | 'wasapi_exclusive' | 'directsound' | 'asio';
@@ -98,6 +99,7 @@ export interface SharedAppSyncState {
   isDirty: boolean;
   workspace: WorkspaceLayoutState;
   themeId: string;
+  customThemes?: ThemeTokens[];
   graphicsProfile: GraphicsPerfProfile;
 }
 

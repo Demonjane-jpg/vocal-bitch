@@ -9,6 +9,11 @@ export type WidgetTypeId =
   | 'effects_rack'
   | 'take_comp'
   | 'lyrics'
+  | 'pitch_editor'
+  | 'harmony_doubler'
+  | 'theme_creator'
+  | 'shortcuts_guide'
+  | 'voice_profiles'
   | 'ai_generate'
   | 'model_manager'
   | 'audio_device'
@@ -135,6 +140,12 @@ export interface WorkspacePresetFile {
   themeId?: string;
   graphicsProfile?: GraphicsPerfProfile;
   background?: BackgroundCustomization;
+}
+
+export interface ShortcutBinding {
+  id: string;
+  label: string;
+  keys: string;
 }
 
 export type PartialRestoreMode = 'replace_all' | 'layout_only' | 'theme_only' | 'add_missing_widgets';

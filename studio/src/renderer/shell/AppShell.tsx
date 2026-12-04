@@ -1,12 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
   AudioWaveform,
+  Brush,
   FileText,
   FolderOpen,
+  HelpCircle,
   Layers,
   LayoutGrid,
   Lock,
   Mic,
+  Music,
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
@@ -20,6 +23,8 @@ import {
   Square,
   Undo2,
   Unlock,
+  UserCheck,
+  Users,
   Wand2
 } from 'lucide-react';
 import { projectStore } from '../stores/projectStore';
@@ -148,12 +153,17 @@ export const AppShell: React.FC = () => {
     { label: 'Record', icon: <Mic size={15} />, action: () => workspaceStore.openOrFocusWidget('record') },
     { label: 'Takes', icon: <Layers size={15} />, action: () => workspaceStore.openOrFocusWidget('take_comp') },
     { label: 'Edit', icon: <AudioWaveform size={15} />, action: () => workspaceStore.openOrFocusWidget('timeline') },
+    { label: 'Pitch', icon: <Music size={15} />, action: () => workspaceStore.openOrFocusWidget('pitch_editor') },
+    { label: 'Harmony', icon: <Users size={15} />, action: () => workspaceStore.openOrFocusWidget('harmony_doubler') },
     { label: 'Effects', icon: <Sparkles size={15} />, action: () => workspaceStore.openOrFocusWidget('effects_rack') },
     { label: 'Lyrics', icon: <FileText size={15} />, action: () => workspaceStore.openOrFocusWidget('lyrics') },
     { label: 'Mix', icon: <Sliders size={15} />, action: () => workspaceStore.openOrFocusWidget('mixer') },
     { label: 'AI Tools', icon: <Wand2 size={15} />, action: () => workspaceStore.openOrFocusWidget('ai_generate') },
+    { label: 'Voices', icon: <UserCheck size={15} />, action: () => workspaceStore.openOrFocusWidget('voice_profiles') },
     { label: 'Themes', icon: <Palette size={15} />, action: () => workspaceStore.openOrFocusWidget('workspace_settings') },
-    { label: 'Audio Setup', icon: <Settings size={15} />, action: () => workspaceStore.openOrFocusWidget('audio_device') }
+    { label: 'Theme Maker', icon: <Brush size={15} />, action: () => workspaceStore.openOrFocusWidget('theme_creator') },
+    { label: 'Audio Setup', icon: <Settings size={15} />, action: () => workspaceStore.openOrFocusWidget('audio_device') },
+    { label: 'Help', icon: <HelpCircle size={15} />, action: () => workspaceStore.openOrFocusWidget('shortcuts_guide') }
   ];
 
   return (
@@ -264,7 +274,7 @@ export const AppShell: React.FC = () => {
             onChange={(e) => workspaceStore.setTheme(e.target.value)}
             title="Live Theme Switcher"
           >
-            {BUILTIN_THEMES.map((t) => (
+            {[...BUILTIN_THEMES, ...wsSnap.customThemes].map((t) => (
               <option key={t.id} value={t.id}>
                 {t.name}
               </option>

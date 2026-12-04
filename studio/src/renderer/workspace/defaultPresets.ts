@@ -7,6 +7,7 @@ export function buildAllInOneLayout(): WorkspaceLayoutState {
   const lyrics = createWidgetLeaf('lyrics', { id: 'w_lyrics', complexity: 'standard' });
   const timeline = createWidgetLeaf('timeline', { id: 'w_timeline', complexity: 'standard' });
   const effects = createWidgetLeaf('effects_rack', { id: 'w_effects', complexity: 'standard' });
+  const pitch = createWidgetLeaf('pitch_editor', { id: 'w_pitch', complexity: 'standard' });
   const takeComp = createWidgetLeaf('take_comp', { id: 'w_comp', complexity: 'standard' });
   const audioDevice = createWidgetLeaf('audio_device', { id: 'w_device', complexity: 'simple' });
   const systemMonitor = createWidgetLeaf('system_monitor', { id: 'w_sysmon', complexity: 'simple' });
@@ -26,7 +27,7 @@ export function buildAllInOneLayout(): WorkspaceLayoutState {
     kind: 'tabs',
     id: nextLayoutId('tabs'),
     activeWidgetId: effects.id,
-    tabs: [effects, takeComp, audioDevice, exportW, systemMonitor]
+    tabs: [effects, pitch, takeComp, audioDevice, exportW, systemMonitor]
   };
 
   const middleRow: DockNode = {
