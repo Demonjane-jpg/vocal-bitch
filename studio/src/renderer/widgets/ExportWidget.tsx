@@ -5,6 +5,8 @@ import { projectStore } from '../stores/projectStore';
 
 export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
+  const [format, setFormat] = useState<'wav' | 'flac' | 'ogg' | 'mp3'>('wav');
+  const [targetLufs, setTargetLufs] = useState<number>(0);
   const [bitDepth, setBitDepth] = useState<16 | 24 | 32>(24);
   const [sampleRate, setSampleRate] = useState(48000);
   const [channels, setChannels] = useState<1 | 2>(2);
@@ -24,20 +26,39 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
 
     setBusy(true);
     try {
-      const res = (await window.vbApi.engineCall('audio.exportWav', {
+      const res = (await window.vbApi.engineCall('audio.exportMastered', {
         outputPath: outPath,
         sampleRate,
         bitDepth,
         channels,
         applyDither,
         startSample: rangeMode === 'loop' ? p.loopStartSamples : 0,
-        endSample: rangeMode === 'loop' ? p.loopEndSamples : -1
+        endSample: rangeMode === 'loop' ? p.loopEndSamples : -1,
+        targetLufs,
+        ceilingDb: p.mastering?.limiter.ceilingDb ?? -1.0
       })) as { outputPath: string; framesExported: number; durationSeconds: number };
-      setStatus(
-        `Exported ${res.durationSeconds.toFixed(2)}s (${res.framesExported.toLocaleString()} frames) to ${res.outputPath}`
-      );
+
+      if (format === 'wav') {
+        setStatus(
+          `Exported ${res.durationSeconds.toFixed(2)}s (${res.framesExported.toLocaleString()} frames) WAV to ${res.outputPath}`
+        );
+      } else {
+        const finalOut = res.outputPath.replace(/\.wav$/i, '') + `.${format}`;
+        const tr = (await window.vbApi.aiRequest('POST', '/audio/transcode', {
+          input_wav_path: res.outputPath,
+          output_path: finalOut,
+          format,
+          bitrate_kbps: 320,
+          metadata: { title: p.songTitle || p.name, artist: p.artist || '' }
+        })) as { ok: boolean; status: string; output_path?: string; message?: string };
+        if (tr.ok && tr.output_path) {
+          setStatus(`Exported ${res.durationSeconds.toFixed(2)}s ${format.toUpperCase()} to ${tr.output_path}`);
+        } else {
+          setStatus(tr.message || `Rendered WAV, but ${format.toUpperCase()} transcoding returned: ${tr.status}`);
+        }
+      }
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'WAV export failed.');
+      setStatus(e instanceof Error ? e.message : 'Export failed.');
     } finally {
       setBusy(false);
     }
@@ -45,6 +66,36 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+          <span style={{ fontSize: 11, color: 'var(--vb-text-secondary)' }}>Format</span>
+          <select
+            className="vb-select"
+            value={format}
+            onChange={(e) => setFormat(e.target.value as 'wav' | 'flac' | 'ogg' | 'mp3')}
+          >
+            <option value="wav">WAV (PCM / Float)</option>
+            <option value="flac">FLAC (24-bit Lossless)</option>
+            <option value="ogg">OGG Vorbis</option>
+            <option value="mp3">MP3 (320k FFmpeg)</option>
+          </select>
+        </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+          <span style={{ fontSize: 11, color: 'var(--vb-text-secondary)' }}>Loudness Target</span>
+          <select
+            className="vb-select"
+            value={targetLufs}
+            onChange={(e) => setTargetLufs(Number(e.target.value))}
+          >
+            <option value={0}>Off (As Mixed)</option>
+            <option value={-14}>Streaming (-14 LUFS)</option>
+            <option value={-9}>Loud Pop/Club (-9 LUFS)</option>
+            <option value={-16}>Podcast/Spoken (-16 LUFS)</option>
+          </select>
+        </label>
+      </div>
+
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
         <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           <span style={{ fontSize: 11, color: 'var(--vb-text-secondary)' }}>Bit Depth</span>
@@ -115,7 +166,7 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
       )}
 
       <button className="vb-btn vb-btn-primary" disabled={busy} onClick={() => void handleExport()}>
-        <Download size={14} /> {busy ? 'Rendering WAV...' : 'Export WAV Mixdown'}
+        <Download size={14} /> {busy ? `Rendering ${format.toUpperCase()}...` : `Export ${format.toUpperCase()} Mixdown`}
       </button>
 
       {status && (

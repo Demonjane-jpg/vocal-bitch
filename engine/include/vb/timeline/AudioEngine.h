@@ -1,6 +1,8 @@
 #pragma once
 
 #include "vb/core/Telemetry.h"
+#include "vb/dsp/MasteringChain.h"
+#include "vb/dsp/SongAnalyzer.h"
 #include "vb/dsp/SpectralNoiseReducer.h"
 #include "vb/hal/AudioDeviceManager.h"
 #include "vb/pitch/PitchDetector.h"
@@ -36,6 +38,8 @@ struct ExportWavRequest {
     bool applyDither = true;
     int64_t startSample = 0;
     int64_t endSample = -1; // -1 = full project end
+    float targetLufs = 0.0f; // <= -5.0 enables ITU-R BS.1770-4 loudness normalization pass
+    float ceilingDb = -1.0f;
 };
 
 struct ExportWavResult {
@@ -115,6 +119,10 @@ public:
         std::string& errorOut
     );
 
+    // Stage 4 Mastering & Song Diagnostics
+    bool analyzeSongSource(const std::string& sourceId, SongAnalysisResult& out, std::string& errorOut);
+    bool measureMixLoudness(SongAnalysisResult& out, std::string& errorOut);
+
     // Graph synchronization (called on control thread; swaps atomically into RT thread)
     void updateProjectGraph(
         uint32_t sampleRate,
@@ -125,7 +133,9 @@ public:
         int64_t loopStartSamples,
         int64_t loopEndSamples,
         float masterVolumeDb,
-        std::vector<TrackState> tracks
+        std::vector<TrackState> tracks,
+        MasteringParams mastering = {},
+        bool referenceAuditionActive = false
     );
 
     // Transport
@@ -173,6 +183,8 @@ private:
     int64_t loopStartSamples_ = 0;
     int64_t loopEndSamples_ = 0;
     float masterVolumeDb_ = 0.0f;
+    bool referenceAuditionActive_ = false;
+    MasteringParams mastering_{};
     std::vector<TrackState> tracks_;
     std::unordered_map<std::string, LoadedSourceEntry> sources_;
 

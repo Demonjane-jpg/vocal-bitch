@@ -1,12 +1,15 @@
 import {
   createDefaultProject,
   createDefaultTrackEffects,
+  MASTERING_PRESETS,
   normalizeProjectData,
   TRACK_ROLE_COLORS,
   type AudioAsset,
   type AudioClip,
+  type AutomationLane,
   type CompSegment,
   type LyricsData,
+  type MasteringParams,
   type ProjectData,
   type ProjectTrack,
   type TrackEffectsParams,
@@ -168,8 +171,12 @@ export class ProjectStore {
         solo: false,
         armed: role === 'lead_vocal',
         monitorInput: false,
+        isReference: role === 'reference',
         inputGainDb: 0,
+        sendReverb: 0,
+        sendDelay: 0,
         effects: createDefaultTrackEffects(),
+        automation: [],
         takes: [],
         compSegments: [],
         clips: []
@@ -422,6 +429,49 @@ export class ProjectStore {
 
   public updateLyrics(lyrics: LyricsData, recordUndo = true): void {
     this.mutate(recordUndo, (p) => ({ ...p, lyrics }));
+  }
+
+  public updateMastering(mastering: MasteringParams, recordUndo = true): void {
+    this.mutate(recordUndo, (p) => ({ ...p, mastering }));
+  }
+
+  public applyMasteringPreset(presetId: string): void {
+    const found = MASTERING_PRESETS.find((pr) => pr.id === presetId);
+    if (!found) return;
+    const copy = JSON.parse(JSON.stringify(found.params)) as MasteringParams;
+    this.mutate(true, (p) => ({ ...p, mastering: copy }));
+  }
+
+  public toggleReferenceAudition(active?: boolean): void {
+    this.mutate(false, (p) => ({
+      ...p,
+      referenceAuditionActive: active !== undefined ? active : !p.referenceAuditionActive
+    }));
+  }
+
+  public setTrackSends(
+    trackId: number,
+    sends: { sendReverb?: number; sendDelay?: number },
+    recordUndo = false
+  ): void {
+    this.mutate(recordUndo, (p) => ({
+      ...p,
+      tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, ...sends } : t))
+    }));
+  }
+
+  public setTrackAutomation(trackId: number, lane: AutomationLane, recordUndo = true): void {
+    this.mutate(recordUndo, (p) => ({
+      ...p,
+      tracks: p.tracks.map((t) => {
+        if (t.id !== trackId) return t;
+        const rest = t.automation.filter((a) => a.param !== lane.param);
+        return {
+          ...t,
+          automation: lane.points.length > 0 ? [...rest, lane] : rest
+        };
+      })
+    }));
   }
 }
 

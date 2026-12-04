@@ -50,6 +50,83 @@ BitDepth parseBitDepth(int bits) {
     return BitDepth::Int24;
 }
 
+ParametricEqParams parseEqJson(const json& q) {
+    ParametricEqParams eq;
+    eq.enabled = q.value("enabled", false);
+    auto parseBand = [&](const char* key, EqBandParams& b) {
+        if (q.contains(key) && q[key].is_object()) {
+            b.enabled = q[key].value("enabled", true);
+            b.freqHz = q[key].value("freqHz", b.freqHz);
+            b.gainDb = q[key].value("gainDb", 0.0);
+            b.q = q[key].value("q", b.q);
+        }
+    };
+    parseBand("hpf", eq.hpf);
+    parseBand("lowShelf", eq.lowShelf);
+    parseBand("mid1", eq.mid1);
+    parseBand("mid2", eq.mid2);
+    parseBand("highShelf", eq.highShelf);
+    return eq;
+}
+
+MasteringParams parseMasteringJson(const json& mj) {
+    MasteringParams mp;
+    mp.bypassAll = mj.value("bypassAll", false);
+    if (mj.contains("eq") && mj["eq"].is_object()) {
+        mp.eq = parseEqJson(mj["eq"]);
+    }
+    if (mj.contains("multiband") && mj["multiband"].is_object()) {
+        const auto& mb = mj["multiband"];
+        mp.multiband.enabled = mb.value("enabled", false);
+        auto parseBand = [&](const char* key, MultibandBandParams& b) {
+            if (mb.contains(key) && mb[key].is_object()) {
+                b.thresholdDb = mb[key].value("thresholdDb", b.thresholdDb);
+                b.ratio = mb[key].value("ratio", b.ratio);
+                b.makeupGainDb = mb[key].value("makeupGainDb", b.makeupGainDb);
+            }
+        };
+        parseBand("low", mp.multiband.low);
+        parseBand("mid", mp.multiband.mid);
+        parseBand("high", mp.multiband.high);
+    }
+    if (mj.contains("imager") && mj["imager"].is_object()) {
+        const auto& im = mj["imager"];
+        mp.imager.enabled = im.value("enabled", false);
+        mp.imager.width = im.value("width", 1.0f);
+        mp.imager.monoBassHz = im.value("monoBassHz", 120.0f);
+    }
+    if (mj.contains("limiter") && mj["limiter"].is_object()) {
+        const auto& lm = mj["limiter"];
+        mp.limiter.enabled = lm.value("enabled", true);
+        mp.limiter.ceilingDb = lm.value("ceilingDb", -1.0f);
+        mp.limiter.driveDb = lm.value("driveDb", 0.0f);
+        mp.limiter.releaseMs = lm.value("releaseMs", 60.0f);
+    }
+    return mp;
+}
+
+json songAnalysisToJson(const SongAnalysisResult& r) {
+    return {
+        {"estimatedBpm", r.estimatedBpm},
+        {"detectedKeyRoot", r.detectedKeyRoot},
+        {"detectedIsMinor", r.detectedIsMinor},
+        {"integratedLufs", r.integratedLufs},
+        {"maxShortTermLufs", r.maxShortTermLufs},
+        {"truePeakDb", r.truePeakDb},
+        {"crestFactorDb", r.crestFactorDb},
+        {"stereoCorrelation", r.stereoCorrelation},
+        {"bandSubDb", r.bandSubDb},
+        {"bandLowMidDb", r.bandLowMidDb},
+        {"bandHighMidDb", r.bandHighMidDb},
+        {"bandAirDb", r.bandAirDb},
+        {"hum5060RatioDb", r.hum5060RatioDb},
+        {"sibilanceRatioDb", r.sibilanceRatioDb},
+        {"clippingSamples", r.clippingSamples},
+        {"suggestedMasterPreset", r.suggestedMasterPreset},
+        {"warnings", r.warnings}
+    };
+}
+
 json telemetryToJson(const EngineTelemetry& t) {
     json tracks = json::array();
     for (uint32_t i = 0; i < t.activeTrackCount && i < kMaxTelemetryTracks; ++i) {
@@ -84,6 +161,10 @@ json telemetryToJson(const EngineTelemetry& t) {
         {"masterPeakR", t.masterPeakR},
         {"masterRmsL", t.masterRmsL},
         {"masterRmsR", t.masterRmsR},
+        {"masterMomentaryLufs", t.masterMomentaryLufs},
+        {"masterShortTermLufs", t.masterShortTermLufs},
+        {"masterTruePeakDb", t.masterTruePeakDb},
+        {"masterLimiterGrDb", t.masterLimiterGrDb},
         {"masterClipping", t.masterClipping},
         {"inputPeakL", t.inputPeakL},
         {"inputPeakR", t.inputPeakR},
@@ -377,6 +458,60 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
     return errResp("unknown_method", "Unknown vocal RPC method: " + method);
 }
 
+std::string LocalRpcServer::handleMasteringAndAnalysisRpc(
+    const std::string& method,
+    const std::string& paramsJson,
+    const std::string& idJson
+) {
+    const json id = json::parse(idJson);
+    const json params = json::parse(paramsJson);
+    auto okResp = [&](const json& res) {
+        return json({{"id", id}, {"ok", true}, {"result", res}}).dump();
+    };
+    auto errResp = [&](const std::string& code, const std::string& msg) {
+        return json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}).dump();
+    };
+
+    if (method == "audio.analyzeSong") {
+        const std::string sourceId = params.value("sourceId", "");
+        SongAnalysisResult res;
+        std::string err;
+        if (!engine_.analyzeSongSource(sourceId, res, err)) {
+            return errResp("song_analysis_error", err);
+        }
+        return okResp(songAnalysisToJson(res));
+    }
+    if (method == "audio.measureMixLoudness") {
+        SongAnalysisResult res;
+        std::string err;
+        if (!engine_.measureMixLoudness(res, err)) {
+            return errResp("mix_measure_error", err);
+        }
+        return okResp(songAnalysisToJson(res));
+    }
+    if (method == "audio.exportMastered") {
+        ExportWavRequest er;
+        er.outputPath = params.value("outputPath", "");
+        er.sampleRate = params.value("sampleRate", 48000u);
+        er.bitDepth = parseBitDepth(params.value("bitDepth", 24));
+        er.channels = params.value("channels", 2u);
+        er.applyDither = params.value("applyDither", true);
+        er.startSample = params.value("startSample", int64_t{0});
+        er.endSample = params.value("endSample", int64_t{-1});
+        er.targetLufs = params.value("targetLufs", 0.0f);
+        er.ceilingDb = params.value("ceilingDb", -1.0f);
+
+        const auto res = engine_.exportWav(er, nullptr);
+        if (!res.ok) return errResp("export_error", res.errorMessage);
+        return okResp({
+            {"outputPath", res.outputPath},
+            {"framesExported", res.framesExported},
+            {"durationSeconds", res.durationSeconds}
+        });
+    }
+    return errResp("unknown_method", "Unknown RPC method: " + method);
+}
+
 std::string LocalRpcServer::handleRequestLine(const std::string& line) {
     json req;
     try {
@@ -556,6 +691,10 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             const int64_t loopStart = params.value("loopStartSamples", int64_t{0});
             const int64_t loopEnd = params.value("loopEndSamples", int64_t{0});
             const float masterDb = params.value("masterVolumeDb", 0.0f);
+            const bool refAudition = params.value("referenceAuditionActive", false);
+            const MasteringParams mastering = (params.contains("mastering") && params["mastering"].is_object())
+                ? parseMasteringJson(params["mastering"])
+                : MasteringParams{};
 
             std::vector<TrackState> tracks;
             if (params.contains("tracks") && params["tracks"].is_array()) {
@@ -569,7 +708,25 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
                     t.solo = tj.value("solo", false);
                     t.armed = tj.value("armed", false);
                     t.monitorInput = tj.value("monitorInput", false);
+                    t.isReference = tj.value("isReference", false);
                     t.inputGainDb = tj.value("inputGainDb", 0.0f);
+                    t.sendReverb = tj.value("sendReverb", 0.0f);
+                    t.sendDelay = tj.value("sendDelay", 0.0f);
+                    if (tj.contains("automation") && tj["automation"].is_array()) {
+                        for (const auto& aj : tj["automation"]) {
+                            AutomationLane lane;
+                            lane.param = aj.value("param", "");
+                            if (aj.contains("points") && aj["points"].is_array()) {
+                                for (const auto& pj : aj["points"]) {
+                                    AutomationPoint pt;
+                                    pt.samplePos = pj.value("samplePos", int64_t{0});
+                                    pt.value = pj.value("value", 0.0f);
+                                    lane.points.push_back(pt);
+                                }
+                            }
+                            t.automation.push_back(std::move(lane));
+                        }
+                    }
                     if (tj.contains("effects") && tj["effects"].is_object()) {
                         const auto& ej = tj["effects"];
                         t.effects.bypassAll = ej.value("bypassAll", false);
@@ -670,8 +827,23 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
                 }
             }
 
-            engine_.updateProjectGraph(sr, bpm, metroOn, metroDb, loopOn, loopStart, loopEnd, masterDb, std::move(tracks));
+            engine_.updateProjectGraph(
+                sr,
+                bpm,
+                metroOn,
+                metroDb,
+                loopOn,
+                loopStart,
+                loopEnd,
+                masterDb,
+                std::move(tracks),
+                mastering,
+                refAudition
+            );
             return okResp({{"synced", true}});
+        }
+        if (method == "audio.analyzeSong" || method == "audio.measureMixLoudness" || method == "audio.exportMastered") {
+            return handleMasteringAndAnalysisRpc(method, params.dump(), id.dump());
         }
         if (method == "audio.exportWav") {
             ExportWavRequest er;

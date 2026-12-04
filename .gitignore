@@ -5,7 +5,8 @@ studio/node_modules/
 studio/out/
 studio/dist/
 ai-worker/.venv/
-ai-worker/__pycache__/
+**/__pycache__/
+*.pyc
 ai-worker/.pytest_cache/
 ai-worker/benchmarks/outputs/
 

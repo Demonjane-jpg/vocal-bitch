@@ -59,6 +59,10 @@ export interface EngineTelemetryPayload {
   masterPeakR: number;
   masterRmsL: number;
   masterRmsR: number;
+  masterMomentaryLufs?: number;
+  masterShortTermLufs?: number;
+  masterTruePeakDb?: number;
+  masterLimiterGrDb?: number;
   masterClipping: boolean;
   inputPeakL: number;
   inputPeakR: number;

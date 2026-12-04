@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vb/core/Types.h"
+#include "vb/dsp/MasteringChain.h"
 #include "vb/dsp/TrackEffectsChain.h"
 #include "vb/io/AudioBuffer.h"
 
@@ -11,6 +12,16 @@
 #include <vector>
 
 namespace vb {
+
+struct AutomationPoint {
+    int64_t samplePos = 0;
+    float value = 0.0f;
+};
+
+struct AutomationLane {
+    std::string param; // "volumeDb", "pan", "sendReverb", "sendDelay"
+    std::vector<AutomationPoint> points;
+};
 
 struct AudioClip {
     uint64_t id = 0;
@@ -34,8 +45,12 @@ struct TrackState {
     bool solo = false;
     bool armed = false;
     bool monitorInput = false;
+    bool isReference = false;
     float inputGainDb = 0.0f;
+    float sendReverb = 0.0f;
+    float sendDelay = 0.0f;
     TrackEffectsParams effects;
+    std::vector<AutomationLane> automation;
     std::vector<AudioClip> clips;
 };
 
@@ -53,6 +68,8 @@ struct EngineSnapshot {
     int64_t loopStartSamples = 0;
     int64_t loopEndSamples = 0;
     float masterVolumeDb = 0.0f;
+    bool referenceAuditionActive = false;
+    MasteringParams mastering;
     std::vector<TrackState> tracks;
     std::unordered_map<std::string, std::shared_ptr<const AudioBuffer>> sources;
 };

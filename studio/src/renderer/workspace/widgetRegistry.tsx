@@ -15,8 +15,10 @@ import {
   Music,
   Palette,
   Play,
+  RefreshCw,
   Sliders,
   Sparkles,
+  Split,
   UserCheck,
   Users,
   Wand2
@@ -27,7 +29,11 @@ import { TransportWidget } from '../widgets/TransportWidget';
 import { TimelineWidget } from '../widgets/TimelineWidget';
 import { MixerWidget } from '../widgets/MixerWidget';
 import { MasterWidget } from '../widgets/MasterWidget';
+import { MasteringWidget } from '../widgets/MasteringWidget';
 import { EffectsRackWidget } from '../widgets/EffectsRackWidget';
+import { StemSeparatorWidget } from '../widgets/StemSeparatorWidget';
+import { SongAnalyzerWidget } from '../widgets/SongAnalyzerWidget';
+import { AiRemixStudioWidget } from '../widgets/AiRemixStudioWidget';
 import { TakeCompWidget } from '../widgets/TakeCompWidget';
 import { LyricsWidget } from '../widgets/LyricsWidget';
 import { AiGenerateWidget } from '../widgets/AiGenerateWidget';
@@ -110,6 +116,46 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
     allowMultiple: false,
     defaultComplexity: 'standard',
     render: (p) => <MasterWidget {...p} />
+  },
+  mastering: {
+    type: 'mastering',
+    title: 'Mastering Suite & LUFS',
+    category: 'Mixing',
+    description: 'Master EQ, 3-band multiband comp, stereo imager, true-peak limiter, LUFS meters & Reference A/B.',
+    icon: <Sliders size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <MasteringWidget {...p} />
+  },
+  song_analyzer: {
+    type: 'song_analyzer',
+    title: 'Song & Mix Diagnostics',
+    category: 'Technical',
+    description: 'BPM, key, LUFS, true-peak, stereo correlation, 50/60 Hz hum, clipping & preset advisor.',
+    icon: <Activity size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <SongAnalyzerWidget {...p} />
+  },
+  stem_separator: {
+    type: 'stem_separator',
+    title: 'Stem Separator',
+    category: 'Editing',
+    description: 'Isolate vocals, bass, drums, and other stems offline onto separate multitrack lanes.',
+    icon: <Split size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <StemSeparatorWidget {...p} />
+  },
+  ai_remix_studio: {
+    type: 'ai_remix_studio',
+    title: 'AI Extend, Inpaint & Cover',
+    category: 'Technical',
+    description: 'Milestone D audio-conditioned song extension, section replacement, and style remixing.',
+    icon: <RefreshCw size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <AiRemixStudioWidget {...p} />
   },
   effects_rack: {
     type: 'effects_rack',

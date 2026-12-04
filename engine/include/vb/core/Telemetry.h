@@ -45,6 +45,10 @@ struct EngineTelemetry {
     float masterPeakR = 0.0f;
     float masterRmsL = 0.0f;
     float masterRmsR = 0.0f;
+    float masterMomentaryLufs = -70.0f;
+    float masterShortTermLufs = -70.0f;
+    float masterTruePeakDb = -90.0f;
+    float masterLimiterGrDb = 0.0f;
 
     float inputPeakL = 0.0f;
     float inputPeakR = 0.0f;

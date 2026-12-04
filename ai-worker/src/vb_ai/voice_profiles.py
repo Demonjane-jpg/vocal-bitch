@@ -381,16 +381,13 @@ def submit_voice_conversion(
             ),
         }
 
-    def _run_conversion(ctx: Any) -> Dict[str, Any]:
-        ctx.update(0.15, f"Loaded local '{model_id}' runtime configuration")
+    async def _run_conversion(rec: Any) -> Dict[str, Any]:
+        rec.stage = f"Loading '{model_id}' ({target_id}, shift {pitch_shift_semitones:+d} st)"
+        rec.progress = 0.15
         raise RuntimeError(
-            "Seed-VC checkpoint files detected, but neural inference pipeline execution is "
-            "scheduled for Stage 4/6 local runtime integration."
+            "Seed-VC checkpoint files detected, but upstream neural Seed-VC runtime inference "
+            "requires the Seed-VC Python package installed in this worker environment."
         )
 
-    rec = jobs.submit(
-        "voice_conversion",
-        {"model_id": model_id, "target_id": target_id, "pitch_shift_semitones": pitch_shift_semitones},
-        _run_conversion,
-    )
+    rec = jobs.submit(f"voice_convert:{model_id}", _run_conversion)
     return {"accepted": True, "status": rec.status.value, "job_id": rec.id}

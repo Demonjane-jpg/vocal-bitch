@@ -200,6 +200,164 @@ export interface CompSegment {
   crossfadeMs: number;
 }
 
+export interface AutomationPoint {
+  samplePos: number;
+  value: number;
+}
+
+export interface AutomationLane {
+  param: 'volumeDb' | 'pan' | 'sendReverb' | 'sendDelay';
+  points: AutomationPoint[];
+}
+
+export interface MultibandBandParams {
+  thresholdDb: number;
+  ratio: number;
+  makeupGainDb: number;
+}
+
+export interface MasteringParams {
+  bypassAll: boolean;
+  eq: TrackEffectsParams['eq'];
+  multiband: {
+    enabled: boolean;
+    low: MultibandBandParams;
+    mid: MultibandBandParams;
+    high: MultibandBandParams;
+  };
+  imager: {
+    enabled: boolean;
+    width: number;
+    monoBassHz: number;
+  };
+  limiter: {
+    enabled: boolean;
+    ceilingDb: number;
+    driveDb: number;
+    releaseMs: number;
+  };
+}
+
+export function createDefaultMasteringParams(): MasteringParams {
+  const defEq = createDefaultTrackEffects().eq;
+  return {
+    bypassAll: false,
+    eq: {
+      ...defEq,
+      hpf: { enabled: true, freqHz: 30, gainDb: 0, q: 0.707 },
+      lowShelf: { enabled: true, freqHz: 90, gainDb: 0, q: 0.707 },
+      mid1: { enabled: true, freqHz: 420, gainDb: 0, q: 1.0 },
+      mid2: { enabled: true, freqHz: 2800, gainDb: 0, q: 1.0 },
+      highShelf: { enabled: true, freqHz: 11000, gainDb: 0, q: 0.707 }
+    },
+    multiband: {
+      enabled: false,
+      low: { thresholdDb: -18, ratio: 2.4, makeupGainDb: 0.5 },
+      mid: { thresholdDb: -18, ratio: 2.5, makeupGainDb: 0.5 },
+      high: { thresholdDb: -20, ratio: 2.8, makeupGainDb: 0.5 }
+    },
+    imager: {
+      enabled: false,
+      width: 1.0,
+      monoBassHz: 120
+    },
+    limiter: {
+      enabled: false,
+      ceilingDb: -1.0,
+      driveDb: 0.0,
+      releaseMs: 60
+    }
+  };
+}
+
+export interface MasteringPreset {
+  id: string;
+  name: string;
+  description: string;
+  params: MasteringParams;
+}
+
+export const MASTERING_PRESETS: MasteringPreset[] = [
+  {
+    id: 'streaming_balanced',
+    name: 'Streaming Balanced (-14 LUFS)',
+    description: 'Clean sub cut, gentle glue multiband, centered low-end, -1.0 dBTP limiter.',
+    params: (() => {
+      const p = createDefaultMasteringParams();
+      p.eq.enabled = true;
+      p.eq.highShelf.gainDb = 1.0;
+      p.multiband.enabled = true;
+      p.imager = { enabled: true, width: 1.08, monoBassHz: 110 };
+      p.limiter = { enabled: true, ceilingDb: -1.0, driveDb: 2.0, releaseMs: 65 };
+      return p;
+    })()
+  },
+  {
+    id: 'warm_bright',
+    name: 'Warm & Airy Vocal Master',
+    description: 'Enhances 11 kHz air and tames boxy low-mids while keeping vocal warmth.',
+    params: (() => {
+      const p = createDefaultMasteringParams();
+      p.eq.enabled = true;
+      p.eq.mid1.gainDb = -1.2;
+      p.eq.highShelf.gainDb = 2.2;
+      p.multiband.enabled = true;
+      p.imager = { enabled: true, width: 1.12, monoBassHz: 120 };
+      p.limiter = { enabled: true, ceilingDb: -1.0, driveDb: 2.5, releaseMs: 70 };
+      return p;
+    })()
+  },
+  {
+    id: 'punchy_modern',
+    name: 'Punchy Modern Pop/Rock',
+    description: 'Tight sub control, forward upper-mids, assertive multiband density and drive.',
+    params: (() => {
+      const p = createDefaultMasteringParams();
+      p.eq.enabled = true;
+      p.eq.mid2.gainDb = 1.4;
+      p.eq.highShelf.gainDb = 1.5;
+      p.multiband = {
+        enabled: true,
+        low: { thresholdDb: -20, ratio: 3.0, makeupGainDb: 1.0 },
+        mid: { thresholdDb: -19, ratio: 3.0, makeupGainDb: 1.2 },
+        high: { thresholdDb: -21, ratio: 3.2, makeupGainDb: 0.8 }
+      };
+      p.imager = { enabled: true, width: 1.18, monoBassHz: 125 };
+      p.limiter = { enabled: true, ceilingDb: -1.0, driveDb: 4.0, releaseMs: 50 };
+      return p;
+    })()
+  },
+  {
+    id: 'club_loud',
+    name: 'Club & Electronic Loud',
+    description: 'High loudness push with wide highs, tight mono sub, and fast limiter release.',
+    params: (() => {
+      const p = createDefaultMasteringParams();
+      p.eq.enabled = true;
+      p.eq.lowShelf.gainDb = 1.2;
+      p.eq.highShelf.gainDb = 1.8;
+      p.multiband.enabled = true;
+      p.imager = { enabled: true, width: 1.25, monoBassHz: 140 };
+      p.limiter = { enabled: true, ceilingDb: -0.8, driveDb: 5.5, releaseMs: 38 };
+      return p;
+    })()
+  },
+  {
+    id: 'acoustic_gentle',
+    name: 'Acoustic & Dynamic Master',
+    description: 'Transparent dynamic headroom preservation for ballad and acoustic vocals.',
+    params: (() => {
+      const p = createDefaultMasteringParams();
+      p.eq.enabled = true;
+      p.eq.highShelf.gainDb = 0.8;
+      p.multiband.enabled = false;
+      p.imager = { enabled: true, width: 1.02, monoBassHz: 95 };
+      p.limiter = { enabled: true, ceilingDb: -1.5, driveDb: 0.5, releaseMs: 95 };
+      return p;
+    })()
+  }
+];
+
 export interface ProjectTrack {
   id: number;
   name: string;
@@ -211,8 +369,12 @@ export interface ProjectTrack {
   solo: boolean;
   armed: boolean;
   monitorInput: boolean;
+  isReference: boolean;
   inputGainDb: number;
+  sendReverb: number;
+  sendDelay: number;
   effects: TrackEffectsParams;
+  automation: AutomationLane[];
   takes: VocalTake[];
   compSegments: CompSegment[];
   clips: AudioClip[];
@@ -286,6 +448,8 @@ export interface ProjectData {
   loopStartSamples: number;
   loopEndSamples: number;
   masterVolumeDb: number;
+  referenceAuditionActive: boolean;
+  mastering: MasteringParams;
   nextTrackId: number;
   nextClipId: number;
   assets: Record<string, AudioAsset>;
@@ -331,10 +495,16 @@ export function normalizeProjectData(raw: Partial<ProjectData>): ProjectData {
     ...base,
     ...raw,
     schemaVersion: 2,
+    referenceAuditionActive: raw.referenceAuditionActive ?? false,
+    mastering: raw.mastering ?? createDefaultMasteringParams(),
     lyrics: raw.lyrics ?? base.lyrics,
     generationHistory: raw.generationHistory ?? [],
     tracks: (raw.tracks ?? base.tracks).map((t) => ({
       ...t,
+      isReference: t.isReference ?? t.role === 'reference',
+      sendReverb: t.sendReverb ?? 0,
+      sendDelay: t.sendDelay ?? 0,
+      automation: t.automation ?? [],
       effects: t.effects ?? createDefaultTrackEffects(),
       takes: t.takes ?? [],
       compSegments: t.compSegments ?? [],
@@ -365,6 +535,8 @@ export function createDefaultProject(name = 'Untitled Vocal Project'): ProjectDa
     loopStartSamples: 0,
     loopEndSamples: 48000 * 8,
     masterVolumeDb: 0.0,
+    referenceAuditionActive: false,
+    mastering: createDefaultMasteringParams(),
     nextTrackId: 4,
     nextClipId: 1,
     assets: {},
@@ -380,8 +552,12 @@ export function createDefaultProject(name = 'Untitled Vocal Project'): ProjectDa
         solo: false,
         armed: true,
         monitorInput: false,
+        isReference: false,
         inputGainDb: 0,
+        sendReverb: 0,
+        sendDelay: 0,
         effects: createDefaultTrackEffects(),
+        automation: [],
         takes: [],
         compSegments: [],
         clips: []
@@ -397,8 +573,12 @@ export function createDefaultProject(name = 'Untitled Vocal Project'): ProjectDa
         solo: false,
         armed: false,
         monitorInput: false,
+        isReference: false,
         inputGainDb: 0,
+        sendReverb: 0,
+        sendDelay: 0,
         effects: createDefaultTrackEffects(),
+        automation: [],
         takes: [],
         compSegments: [],
         clips: []
@@ -414,8 +594,12 @@ export function createDefaultProject(name = 'Untitled Vocal Project'): ProjectDa
         solo: false,
         armed: false,
         monitorInput: false,
+        isReference: false,
         inputGainDb: 0,
+        sendReverb: 0,
+        sendDelay: 0,
         effects: createDefaultTrackEffects(),
+        automation: [],
         takes: [],
         compSegments: [],
         clips: []

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "vb/core/Telemetry.h"
+#include "vb/dsp/AlgorithmicReverb.h"
+#include "vb/dsp/MasteringChain.h"
+#include "vb/dsp/StereoDelay.h"
 #include "vb/dsp/TrackEffectsChain.h"
 #include "vb/timeline/TimelineModel.h"
 
@@ -24,6 +27,10 @@ struct RenderBlockStats {
     float masterPeakR = 0.0f;
     float masterRmsL = 0.0f;
     float masterRmsR = 0.0f;
+    float masterMomentaryLufs = -70.0f;
+    float masterShortTermLufs = -70.0f;
+    float masterTruePeakDb = -90.0f;
+    float masterLimiterGrDb = 0.0f;
     bool masterClipping = false;
     uint32_t trackCount = 0;
     std::array<TrackMeter, kMaxTelemetryTracks> trackMeters{};
@@ -65,7 +72,13 @@ private:
     std::vector<double> accumL_;
     std::vector<double> accumR_;
     std::vector<float> trackBuf_;
+    std::vector<float> auxReverbBuf_;
+    std::vector<float> auxDelayBuf_;
+    std::vector<float> masterBlock_;
     std::array<TrackChainSlot, kMaxTelemetryTracks> chainSlots_{};
+    AlgorithmicReverb auxReverb_;
+    StereoDelay auxDelay_;
+    MasteringChain masteringChain_;
 };
 
 } // namespace vb

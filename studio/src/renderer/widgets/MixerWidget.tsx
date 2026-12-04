@@ -164,6 +164,73 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
               </div>
             </div>
 
+            {/* Aux Sends & Quick Volume Automation */}
+            {complexity !== 'simple' && (
+              <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 2, fontSize: 9.5 }}>
+                <label title="Aux Reverb Send">
+                  Rev {Math.round((track.sendReverb ?? 0) * 100)}%
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={track.sendReverb ?? 0}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      projectStore.setTrackSends(track.id, { sendReverb: Number(e.target.value) }, false)
+                    }
+                    style={{ width: '100%' }}
+                  />
+                </label>
+                <label title="Aux Delay Send">
+                  Dly {Math.round((track.sendDelay ?? 0) * 100)}%
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={track.sendDelay ?? 0}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      projectStore.setTrackSends(track.id, { sendDelay: Number(e.target.value) }, false)
+                    }
+                    style={{ width: '100%' }}
+                  />
+                </label>
+                <button
+                  className="vb-btn"
+                  style={{ padding: '1px 4px', fontSize: 9.5 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const sr = projSnap.project.sampleRate || 48000;
+                    const cur = track.automation.find((a) => a.param === 'volumeDb');
+                    if (!cur) {
+                      projectStore.setTrackAutomation(track.id, {
+                        param: 'volumeDb',
+                        points: [
+                          { samplePos: 0, value: -18 },
+                          { samplePos: sr * 2, value: track.volumeDb }
+                        ]
+                      });
+                    } else if (cur.points[0]?.value < 0 && cur.points[cur.points.length - 1]?.value >= -3) {
+                      projectStore.setTrackAutomation(track.id, {
+                        param: 'volumeDb',
+                        points: [
+                          { samplePos: 0, value: track.volumeDb },
+                          { samplePos: sr * 4, value: -24 }
+                        ]
+                      });
+                    } else {
+                      projectStore.setTrackAutomation(track.id, { param: 'volumeDb', points: [] });
+                    }
+                  }}
+                  title="Cycle Volume Automation: Fade-In -> Fade-Out -> Off"
+                >
+                  {track.automation.some((a) => a.param === 'volumeDb') ? 'Vol Auto: ON' : 'Vol Auto'}
+                </button>
+              </div>
+            )}
+
             <div style={{ fontSize: 11, fontFamily: 'Consolas, monospace', color: 'var(--vb-text-secondary)' }}>
               {track.volumeDb.toFixed(1)} dB
             </div>

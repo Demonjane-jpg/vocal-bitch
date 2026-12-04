@@ -16,9 +16,9 @@
 | Synthetic Vocalist Library & Persistent Personas | Custom Voices | Implemented with documented limitations | Stage 3 (12 clean + extreme characters & consent-gated persistent local JSON personas verified in `pytest` & E2E; neural Seed-VC conversion awaits model weights) |
 | Vocal Snippet / Humming / Spoken Idea to Song | Audio Input | Planned | Stage 3–4 (Milestone C/D) |
 | Generative Accompaniment & Instrumental/Vocal Overdubs | Suno Studio 2.0 | Planned | Stage 4 (Milestone D) |
-| Song Extension, Continuation & Section Inpainting | Suno Studio 2.0 | Planned | Stage 4 (Milestone D) |
-| Covers, Remixes & Multi-Reference Mashups | Suno v6 / Studio 2.0 | Planned | Stage 4 (Milestone D) |
-| Native & Extracted Multitrack Stems | Suno Studio 2.0 | Planned | Stage 4 (Milestone D — BS-RoFormer / Mel-Band RoFormer / native stems) |
+| Song Extension, Continuation & Section Inpainting | Suno Studio 2.0 | Partially implemented | Stage 4 (`AiRemixStudioWidget`, `submit_song_extension`, `submit_section_inpaint`, `/generate/extend`, `/generate/inpaint` w/ honest weight & license gates verified in `pytest` & E2E) |
+| Covers, Remixes & Multi-Reference Mashups | Suno v6 / Studio 2.0 | Partially implemented | Stage 4 (`submit_cover_remix`, `/generate/cover`, `MasteringWidget` Reference A/B audition verified) |
+| Native & Extracted Multitrack Stems | Suno Studio 2.0 | Implemented with documented limitations | Stage 4 (`stem_separator.py` local offline `dsp_fast` 4-stem WAV separator & `StemSeparatorWidget` track loader verified; neural `bs_roformer` awaits weight download + `audio-separator`) |
 | Custom Artist Model LoRA Fine-Tuning | Custom Models | Planned | Stage 5 (Milestone E) |
 | Conversational AI Producer (Validated DAW + Gen Actions) | Studio Assistant | Planned | Stage 5 (Milestone E) |
 | AI Sound, Loop & Sample Generation | Sounds | Planned | Stage 6 (Milestone F) |

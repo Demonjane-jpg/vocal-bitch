@@ -17,6 +17,8 @@ function toEngineGraphPayload(p: ProjectData) {
     loopStartSamples: p.loopStartSamples,
     loopEndSamples: p.loopEndSamples,
     masterVolumeDb: p.masterVolumeDb,
+    referenceAuditionActive: p.referenceAuditionActive,
+    mastering: p.mastering,
     tracks: p.tracks.map((t) => ({
       id: t.id,
       name: t.name,
@@ -26,8 +28,12 @@ function toEngineGraphPayload(p: ProjectData) {
       solo: t.solo,
       armed: t.armed,
       monitorInput: t.monitorInput,
+      isReference: t.isReference,
       inputGainDb: t.inputGainDb,
+      sendReverb: t.sendReverb,
+      sendDelay: t.sendDelay,
       effects: t.effects,
+      automation: t.automation,
       clips: t.clips.map((c) => ({
         id: c.id,
         sourceId: c.sourceId,

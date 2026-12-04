@@ -133,6 +133,8 @@ bool AudioEngine::loadSource(
     snap->loopStartSamples = loopStartSamples_;
     snap->loopEndSamples = loopEndSamples_;
     snap->masterVolumeDb = masterVolumeDb_;
+    snap->referenceAuditionActive = referenceAuditionActive_;
+    snap->mastering = mastering_;
     snap->tracks = tracks_;
     for (const auto& [k, v] : sources_) {
         snap->sources.emplace(k, v.buffer);
@@ -354,6 +356,39 @@ bool AudioEngine::generateHarmonyWav(
     return true;
 }
 
+bool AudioEngine::analyzeSongSource(const std::string& sourceId, SongAnalysisResult& out, std::string& errorOut) {
+    std::shared_ptr<const AudioBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        const auto it = sources_.find(sourceId);
+        if (it == sources_.end() || !it->second.buffer) {
+            errorOut = "Source not loaded: " + sourceId;
+            return false;
+        }
+        buf = it->second.buffer;
+    }
+    out = SongAnalyzer::analyze(*buf);
+    return true;
+}
+
+bool AudioEngine::measureMixLoudness(SongAnalysisResult& out, std::string& errorOut) {
+    std::unique_ptr<EngineSnapshot> localCopy;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        if (!currentOwnedSnapshot_) {
+            errorOut = "No project graph loaded.";
+            return false;
+        }
+        localCopy = std::make_unique<EngineSnapshot>(*currentOwnedSnapshot_);
+    }
+    AudioBuffer rendered;
+    if (!OfflineRenderer::renderToBuffer(*localCopy, 0, -1, rendered, errorOut)) {
+        return false;
+    }
+    out = SongAnalyzer::analyze(rendered);
+    return true;
+}
+
 void AudioEngine::updateProjectGraph(
     uint32_t sampleRate,
     double tempoBpm,
@@ -363,7 +398,9 @@ void AudioEngine::updateProjectGraph(
     int64_t loopStartSamples,
     int64_t loopEndSamples,
     float masterVolumeDb,
-    std::vector<TrackState> tracks
+    std::vector<TrackState> tracks,
+    MasteringParams mastering,
+    bool referenceAuditionActive
 ) {
     std::lock_guard<std::mutex> lock(controlMutex_);
     projectSampleRate_ = sampleRate > 0 ? sampleRate : projectSampleRate_;
@@ -374,6 +411,8 @@ void AudioEngine::updateProjectGraph(
     loopStartSamples_ = std::max<int64_t>(0, loopStartSamples);
     loopEndSamples_ = std::max<int64_t>(loopStartSamples_, loopEndSamples);
     masterVolumeDb_ = masterVolumeDb;
+    mastering_ = mastering;
+    referenceAuditionActive_ = referenceAuditionActive;
     tracks_ = std::move(tracks);
 
     auto snap = std::make_unique<EngineSnapshot>();
@@ -386,6 +425,8 @@ void AudioEngine::updateProjectGraph(
     snap->loopStartSamples = loopStartSamples_;
     snap->loopEndSamples = loopEndSamples_;
     snap->masterVolumeDb = masterVolumeDb_;
+    snap->referenceAuditionActive = referenceAuditionActive_;
+    snap->mastering = mastering_;
     snap->tracks = tracks_;
     for (const auto& [k, v] : sources_) {
         snap->sources.emplace(k, v.buffer);
@@ -630,6 +671,10 @@ void AudioEngine::audioCallback(
                 stats.masterPeakR = std::max(stats.masterPeakR, chunkStats.masterPeakR);
                 stats.masterRmsL = std::max(stats.masterRmsL, chunkStats.masterRmsL);
                 stats.masterRmsR = std::max(stats.masterRmsR, chunkStats.masterRmsR);
+                stats.masterMomentaryLufs = chunkStats.masterMomentaryLufs;
+                stats.masterShortTermLufs = chunkStats.masterShortTermLufs;
+                stats.masterTruePeakDb = std::max(stats.masterTruePeakDb, chunkStats.masterTruePeakDb);
+                stats.masterLimiterGrDb = std::max(stats.masterLimiterGrDb, chunkStats.masterLimiterGrDb);
                 stats.masterClipping = stats.masterClipping || chunkStats.masterClipping;
                 stats.trackCount = chunkStats.trackCount;
                 stats.trackMeters = chunkStats.trackMeters;
@@ -682,6 +727,10 @@ void AudioEngine::audioCallback(
     telemetryBuffer_.masterPeakR = stats.masterPeakR;
     telemetryBuffer_.masterRmsL = stats.masterRmsL;
     telemetryBuffer_.masterRmsR = stats.masterRmsR;
+    telemetryBuffer_.masterMomentaryLufs = stats.masterMomentaryLufs;
+    telemetryBuffer_.masterShortTermLufs = stats.masterShortTermLufs;
+    telemetryBuffer_.masterTruePeakDb = stats.masterTruePeakDb;
+    telemetryBuffer_.masterLimiterGrDb = stats.masterLimiterGrDb;
     telemetryBuffer_.masterClipping = stats.masterClipping;
     telemetryBuffer_.inputPeakL = inPeakL;
     telemetryBuffer_.inputPeakR = inPeakR;
