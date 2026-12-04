@@ -1,0 +1,116 @@
+{
+  "hardware": {
+    "cpu_percent": 0.0,
+    "cpu_cores_logical": 32,
+    "ram_used_gb": 20.67,
+    "ram_total_gb": 63.79,
+    "cuda_available": true,
+    "cuda_device_count": 1,
+    "gpu_name": "NVIDIA GeForce RTX 4090",
+    "vram_used_mb": 4264.4,
+    "vram_total_mb": 24564.0,
+    "gpu_util_percent": 20.0,
+    "gpu_temp_c": 35.0,
+    "torch_version": "2.6.0+cu124",
+    "torch_cuda_version": "12.4"
+  },
+  "cuda_sanity": {
+    "cuda_available": true,
+    "device_name": "NVIDIA GeForce RTX 4090",
+    "bf16_matmul_2048_ms": 187.62,
+    "peak_alloc_mb": 32.12
+  },
+  "catalog_check": [
+    {
+      "id": "acestep-v15-xl-turbo",
+      "repo_id": "ACE-Step/acestep-v15-xl-turbo",
+      "code_license": "MIT",
+      "weight_license": "MIT",
+      "commercial_use_allowed": true,
+      "installed_locally": false,
+      "hf_reachable": true,
+      "hf_card_license": "mit",
+      "hf_downloads": 11599,
+      "hf_likes": 238,
+      "error": null
+    },
+    {
+      "id": "acestep-v15-xl-sft",
+      "repo_id": "ACE-Step/acestep-v15-xl-sft",
+      "code_license": "MIT",
+      "weight_license": "MIT",
+      "commercial_use_allowed": true,
+      "installed_locally": false,
+      "hf_reachable": true,
+      "hf_card_license": "mit",
+      "hf_downloads": 11365,
+      "hf_likes": 110,
+      "error": null
+    },
+    {
+      "id": "heartmula-oss-3b",
+      "repo_id": "HeartMuLa/HeartMuLa-oss-3B",
+      "code_license": "Apache-2.0",
+      "weight_license": "Apache-2.0",
+      "commercial_use_allowed": true,
+      "installed_locally": false,
+      "hf_reachable": true,
+      "hf_card_license": "apache-2.0",
+      "hf_downloads": 981,
+      "hf_likes": 262,
+      "error": null
+    },
+    {
+      "id": "diffrhythm-2",
+      "repo_id": "ASLP-lab/DiffRhythm2",
+      "code_license": "Apache-2.0",
+      "weight_license": "Apache-2.0",
+      "commercial_use_allowed": true,
+      "installed_locally": false,
+      "hf_reachable": true,
+      "hf_card_license": "apache-2.0",
+      "hf_downloads": 1199,
+      "hf_likes": 55,
+      "error": null
+    },
+    {
+      "id": "yue-s1-7b",
+      "repo_id": "m-a-p/YuE-s1-7B-anneal-en-cot",
+      "code_license": "Apache-2.0",
+      "weight_license": "CC-BY-NC-4.0 (selected base weights)",
+      "commercial_use_allowed": false,
+      "installed_locally": false,
+      "hf_reachable": true,
+      "hf_card_license": "apache-2.0",
+      "hf_downloads": 2589,
+      "hf_likes": 464,
+      "error": null
+    },
+    {
+      "id": "seed-vc-singing",
+      "repo_id": "Plachtaa/Seed-VC",
+      "code_license": "GPL-3.0",
+      "weight_license": "Verify per checkpoint",
+      "commercial_use_allowed": false,
+      "installed_locally": false,
+      "hf_reachable": false,
+      "hf_card_license": null,
+      "hf_downloads": null,
+      "hf_likes": null,
+      "error": "401 Client Error. (Request ID: Root=1-6b12d4b5-736f925373c9bd3132c55507;33375dc4-8f24-4748-b128-759385750b05)\n\nRepository Not Found for url: https://huggingface.co/api/models/Plachtaa/Seed-VC.\nPlease make sure you specified the correct `repo_id` and `repo_type`.\nIf you are trying to access a private or gated repo, make sure you are authenticated and your token has the required permissions.\nFor more details, see https://huggingface.co/docs/huggingface_hub/authentication\nInvalid username or password."
+    },
+    {
+      "id": "bs-roformer-viperx",
+      "repo_id": "ZFTurbo/Music-Source-Separation-Training",
+      "code_license": "MIT",
+      "weight_license": "MIT",
+      "commercial_use_allowed": true,
+      "installed_locally": false,
+      "hf_reachable": false,
+      "hf_card_license": null,
+      "hf_downloads": null,
+      "hf_likes": null,
+      "error": "401 Client Error. (Request ID: Root=1-6b12d4b5-3f27098e65b86f2c62fdfba1;2ab81f16-5dd2-458c-8966-da65a6ed03ef)\n\nRepository Not Found for url: https://huggingface.co/api/models/ZFTurbo/Music-Source-Separation-Training.\nPlease make sure you specified the correct `repo_id` and `repo_type`.\nIf you are trying to access a private or gated repo, make sure you are authenticated and your token has the required permissions.\nFor more details, see https://huggingface.co/docs/huggingface_hub/authentication\nInvalid username or password."
+    }
+  ]
+}

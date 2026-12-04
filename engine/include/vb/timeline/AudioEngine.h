@@ -1,0 +1,154 @@
+#pragma once
+
+#include "vb/core/Telemetry.h"
+#include "vb/hal/AudioDeviceManager.h"
+#include "vb/io/CrashSafeRecorder.h"
+#include "vb/io/WaveformCache.h"
+#include "vb/timeline/TimelineModel.h"
+#include "vb/timeline/TimelineRenderer.h"
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace vb {
+
+struct LoadedSourceEntry {
+    std::string sourceId;
+    std::string filePath;
+    std::shared_ptr<const AudioBuffer> buffer;
+    WaveformCache peaks;
+};
+
+struct ExportWavRequest {
+    std::string outputPath;
+    uint32_t sampleRate = 48000;
+    BitDepth bitDepth = BitDepth::Int24;
+    uint32_t channels = 2; // 1 = mono folddown, 2 = stereo
+    bool applyDither = true;
+    int64_t startSample = 0;
+    int64_t endSample = -1; // -1 = full project end
+};
+
+struct ExportWavResult {
+    bool ok = false;
+    std::string outputPath;
+    uint64_t framesExported = 0;
+    double durationSeconds = 0.0;
+    std::string errorMessage;
+};
+
+/**
+ * Authoritative audio engine coordinating HAL devices, lock-free playback/monitoring,
+ * crash-safe recording, source caching, and offline WAV rendering.
+ */
+class AudioEngine {
+public:
+    AudioEngine();
+    ~AudioEngine();
+
+    AudioEngine(const AudioEngine&) = delete;
+    AudioEngine& operator=(const AudioEngine&) = delete;
+
+    // Device management
+    DeviceEnumerationResult listDevices(AudioApi api);
+    bool configureDevice(const AudioDeviceConfig& config, std::string& errorOut);
+    DeviceTestResult testDevice(const AudioDeviceConfig& config);
+    AudioDeviceConfig activeDeviceConfig() const;
+
+    // Source management (off audio thread)
+    bool loadSource(const std::string& sourceId, const std::string& filePath, std::string& errorOut, size_t& framesOut, uint32_t& origRateOut);
+    bool getPeaks(const std::string& sourceId, int64_t startSample, int64_t endSample, uint32_t numBins, std::vector<PeakPair>& peaksOut);
+
+    // Graph synchronization (called on control thread; swaps atomically into RT thread)
+    void updateProjectGraph(
+        uint32_t sampleRate,
+        double tempoBpm,
+        bool metronomeEnabled,
+        float metronomeVolumeDb,
+        bool loopEnabled,
+        int64_t loopStartSamples,
+        int64_t loopEndSamples,
+        float masterVolumeDb,
+        std::vector<TrackState> tracks
+    );
+
+    // Transport
+    void play();
+    void pause();
+    void stop();
+    void seek(int64_t samplePos);
+    void setLoop(bool enabled, int64_t startSamples, int64_t endSamples);
+    void setMetronome(bool enabled, float volumeDb, double tempoBpm);
+
+    // Recording
+    bool startRecording(const std::string& outputWavPath, uint64_t targetTrackId, std::string& errorOut);
+    RecordingStopResult stopRecording(bool loadIntoSourceCache = true, const std::string& newSourceId = "");
+
+    // Offline Export
+    ExportWavResult exportWav(const ExportWavRequest& req, std::atomic<bool>* cancelFlag = nullptr);
+
+    // Telemetry (lock-free snapshot copy)
+    EngineTelemetry getTelemetry() const noexcept;
+
+private:
+    void publishSnapshot(std::unique_ptr<EngineSnapshot> nextSnapshot);
+    void reclaimRetiredSnapshots();
+    void audioCallback(
+        const float* inputInterleaved,
+        uint32_t inputChannels,
+        float* outputInterleaved,
+        uint32_t outputChannels,
+        uint32_t frameCount,
+        double callbackLoadEstimate
+    ) noexcept;
+
+    AudioDeviceManager deviceManager_;
+    CrashSafeRecorder recorder_;
+    TimelineRenderer rtRenderer_;
+    MetronomeState rtMetroState_{};
+
+    // Control-thread state protected by controlMutex_
+    mutable std::mutex controlMutex_;
+    uint32_t projectSampleRate_ = 48000;
+    double tempoBpm_ = 120.0;
+    bool metronomeEnabled_ = false;
+    float metronomeVolumeDb_ = -6.0f;
+    bool loopEnabled_ = false;
+    int64_t loopStartSamples_ = 0;
+    int64_t loopEndSamples_ = 0;
+    float masterVolumeDb_ = 0.0f;
+    std::vector<TrackState> tracks_;
+    std::unordered_map<std::string, LoadedSourceEntry> sources_;
+
+    // Lock-free RCU snapshot handoff
+    std::atomic<const EngineSnapshot*> activeSnapshot_{nullptr};
+    std::atomic<uint64_t> rtEpoch_{0};
+    struct RetiredSnapshot {
+        std::unique_ptr<EngineSnapshot> ptr;
+        uint64_t retiredAfterEpoch = 0;
+    };
+    std::vector<RetiredSnapshot> retiredSnapshots_;
+    std::unique_ptr<EngineSnapshot> currentOwnedSnapshot_;
+    uint64_t nextSnapshotVersion_ = 1;
+
+    // Transport atomics
+    std::atomic<bool> isPlaying_{false};
+    std::atomic<bool> isRecording_{false};
+    std::atomic<int64_t> playheadSamples_{0};
+    std::atomic<int64_t> recordStartSample_{0};
+    std::atomic<uint64_t> recordTargetTrackId_{0};
+    std::atomic<uint64_t> xrunCount_{0};
+
+    // Seqlock-protected telemetry
+    mutable std::atomic<uint64_t> telemetrySeq_{0};
+    EngineTelemetry telemetryBuffer_{};
+
+    // Scratch buffer for RT input capture conversion (pre-allocated for kMaxBlockFrames * 2)
+    std::vector<float> rtRecordScratch_;
+};
+
+} // namespace vb

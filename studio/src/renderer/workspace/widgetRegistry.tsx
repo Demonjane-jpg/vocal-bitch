@@ -1,0 +1,148 @@
+import React from 'react';
+import {
+  Activity,
+  AudioWaveform,
+  Cpu,
+  Download,
+  Headphones,
+  LayoutGrid,
+  Mic,
+  Palette,
+  Play,
+  Sliders
+} from 'lucide-react';
+import type { WidgetComplexity, WidgetTypeId } from '../../shared/workspaceTypes';
+import { RecordWidget } from '../widgets/RecordWidget';
+import { TransportWidget } from '../widgets/TransportWidget';
+import { TimelineWidget } from '../widgets/TimelineWidget';
+import { MixerWidget } from '../widgets/MixerWidget';
+import { MasterWidget } from '../widgets/MasterWidget';
+import { AudioDeviceWidget } from '../widgets/AudioDeviceWidget';
+import { ExportWidget } from '../widgets/ExportWidget';
+import { WidgetLibraryWidget } from '../widgets/WidgetLibraryWidget';
+import { WorkspaceSettingsWidget } from '../widgets/WorkspaceSettingsWidget';
+import { SystemMonitorWidget } from '../widgets/SystemMonitorWidget';
+
+export interface WidgetProps {
+  widgetId: string;
+  complexity: WidgetComplexity;
+  linkedTrackId?: number | null;
+}
+
+export interface WidgetMeta {
+  type: WidgetTypeId;
+  title: string;
+  category: 'Recording' | 'Editing' | 'Mixing' | 'Technical' | 'Workspace';
+  description: string;
+  icon: React.ReactNode;
+  allowMultiple: boolean;
+  defaultComplexity: WidgetComplexity;
+  render: (props: WidgetProps) => React.ReactNode;
+}
+
+export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
+  record: {
+    type: 'record',
+    title: 'Record Vocals',
+    category: 'Recording',
+    description: 'Arm tracks, monitor live microphone levels, and record crash-safe WAV takes.',
+    icon: <Mic size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <RecordWidget {...p} />
+  },
+  transport: {
+    type: 'transport',
+    title: 'Transport & Timing',
+    category: 'Recording',
+    description: 'Playback, loop, timecode, BPM, and metronome click controls.',
+    icon: <Play size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <TransportWidget {...p} />
+  },
+  timeline: {
+    type: 'timeline',
+    title: 'Multitrack Timeline',
+    category: 'Editing',
+    description: 'High-resolution cached waveforms and non-destructive clip editing.',
+    icon: <AudioWaveform size={14} />,
+    allowMultiple: true,
+    defaultComplexity: 'standard',
+    render: (p) => <TimelineWidget {...p} />
+  },
+  mixer: {
+    type: 'mixer',
+    title: 'Mixer',
+    category: 'Mixing',
+    description: 'Channel faders, panning, mute/solo/arm, and live L/R peak/RMS metering.',
+    icon: <Sliders size={14} />,
+    allowMultiple: true,
+    defaultComplexity: 'standard',
+    render: (p) => <MixerWidget {...p} />
+  },
+  master: {
+    type: 'master',
+    title: 'Master Output',
+    category: 'Mixing',
+    description: 'Stereo master metering, clipping indicator, and master output gain.',
+    icon: <Activity size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <MasterWidget {...p} />
+  },
+  audio_device: {
+    type: 'audio_device',
+    title: 'Audio Hardware',
+    category: 'Technical',
+    description: 'WASAPI / DirectSound / ASIO device routing, buffer size, and latency auto-test.',
+    icon: <Headphones size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <AudioDeviceWidget {...p} />
+  },
+  export: {
+    type: 'export',
+    title: 'Export WAV',
+    category: 'Technical',
+    description: 'Sample-accurate offline mixdown to 16-bit (TPDF dither), 24-bit, or 32-bit float WAV.',
+    icon: <Download size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <ExportWidget {...p} />
+  },
+  widget_library: {
+    type: 'widget_library',
+    title: 'Widget Library',
+    category: 'Workspace',
+    description: 'Browse, open, locate, and restore modular studio widgets and presets.',
+    icon: <LayoutGrid size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <WidgetLibraryWidget {...p} />
+  },
+  workspace_settings: {
+    type: 'workspace_settings',
+    title: 'Themes & Workspaces',
+    category: 'Workspace',
+    description: 'Live theme engine, graphics performance profiles, and layout presets.',
+    icon: <Palette size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <WorkspaceSettingsWidget {...p} />
+  },
+  system_monitor: {
+    type: 'system_monitor',
+    title: 'Resource Monitor',
+    category: 'Technical',
+    description: 'Real audio engine latency/XRuns and NVML RTX 4090 / CPU/RAM telemetry.',
+    icon: <Cpu size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <SystemMonitorWidget {...p} />
+  }
+};
+
+export function getWidgetMeta(type: WidgetTypeId): WidgetMeta {
+  return WIDGET_REGISTRY[type];
+}

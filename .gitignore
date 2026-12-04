@@ -1,0 +1,20 @@
+# Build & dependency artifacts
+engine/build/
+engine/out/
+studio/node_modules/
+studio/out/
+studio/dist/
+ai-worker/.venv/
+ai-worker/__pycache__/
+ai-worker/.pytest_cache/
+ai-worker/benchmarks/outputs/
+
+# Caches, logs, temp
+*.vbpeaks
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Local models (stored outside repo by default)
+models/

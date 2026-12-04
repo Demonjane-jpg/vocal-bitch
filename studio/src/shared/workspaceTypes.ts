@@ -1,0 +1,125 @@
+export type WidgetComplexity = 'simple' | 'standard' | 'advanced';
+
+export type WidgetTypeId =
+  | 'record'
+  | 'transport'
+  | 'timeline'
+  | 'mixer'
+  | 'master'
+  | 'audio_device'
+  | 'export'
+  | 'widget_library'
+  | 'workspace_settings'
+  | 'system_monitor';
+
+export interface WidgetStyleOverride {
+  accentColor?: string;
+  surfaceBg?: string;
+  opacity?: number;
+  borderRadius?: number;
+}
+
+export interface WidgetLeafNode {
+  kind: 'widget';
+  id: string;
+  widgetType: WidgetTypeId;
+  title?: string;
+  complexity: WidgetComplexity;
+  pinned: boolean;
+  locked: boolean;
+  linkedTrackId?: number | null;
+  styleOverride?: WidgetStyleOverride;
+}
+
+export interface TabGroupNode {
+  kind: 'tabs';
+  id: string;
+  activeWidgetId: string;
+  tabs: WidgetLeafNode[];
+}
+
+export interface SplitNode {
+  kind: 'split';
+  id: string;
+  orientation: 'horizontal' | 'vertical';
+  sizes: number[]; // normalized fractions summing to 1.0
+  children: DockNode[];
+}
+
+export type DockNode = SplitNode | TabGroupNode | WidgetLeafNode;
+
+export type DockDropZone =
+  | 'left'
+  | 'right'
+  | 'top'
+  | 'bottom'
+  | 'center'
+  | 'edge-left'
+  | 'edge-right'
+  | 'edge-top'
+  | 'edge-bottom';
+
+export interface FloatingPanelState {
+  widget: WidgetLeafNode;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zIndex: number;
+}
+
+export interface MinimizedWidgetState {
+  widget: WidgetLeafNode;
+  previousTargetId?: string;
+}
+
+export interface DetachedWindowState {
+  windowId: string;
+  mode: 'popout' | 'workspace';
+  root: DockNode;
+  bounds: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+  displayId?: number;
+  title?: string;
+}
+
+export type GraphicsPerfProfile =
+  | 'max_quality'
+  | 'balanced'
+  | 'low_resource'
+  | 'recording_performance';
+
+export type ReflowMode = 'intelligent' | 'preserve_proportions' | 'manual';
+
+export interface WorkspaceLayoutState {
+  schemaVersion: number;
+  presetId: string;
+  presetName: string;
+  mainRoot: DockNode | null;
+  floating: FloatingPanelState[];
+  minimized: MinimizedWidgetState[];
+  maximized: {
+    widgetId: string;
+    snapshotMainRoot: DockNode | null;
+  } | null;
+  detachedWindows: DetachedWindowState[];
+  editMode: boolean;
+  workspaceLocked: boolean;
+  autoLockDuringRecording: boolean;
+  reflowMode: ReflowMode;
+  sidebarCollapsed: boolean;
+}
+
+export interface WorkspacePresetFile {
+  schemaVersion: number;
+  id: string;
+  name: string;
+  savedAt: string;
+  layout: WorkspaceLayoutState;
+  themeId?: string;
+  graphicsProfile?: GraphicsPerfProfile;
+}

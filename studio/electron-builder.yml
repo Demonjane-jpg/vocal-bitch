@@ -1,0 +1,21 @@
+appId: com.vocalbitch.studio
+productName: Vocal Bitch
+directories:
+  output: dist
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: ../engine/build/Release/vb-engine.exe
+    to: vb-engine.exe
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+    - target: dir
+      arch:
+        - x64
+  signAndEditExecutable: false
+portable:
+  artifactName: VocalBitch-${version}-Portable.exe

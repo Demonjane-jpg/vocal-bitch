@@ -1,0 +1,480 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
+#include "vb/ipc/LocalRpcServer.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace vb {
+
+using json = nlohmann::json;
+
+namespace {
+
+AudioApi parseApi(const std::string& s) {
+    if (s == "wasapi_exclusive") return AudioApi::WasapiExclusive;
+    if (s == "directsound") return AudioApi::DirectSound;
+    if (s == "asio") return AudioApi::Asio;
+    return AudioApi::WasapiShared;
+}
+
+std::string apiToString(AudioApi api) {
+    switch (api) {
+        case AudioApi::WasapiExclusive: return "wasapi_exclusive";
+        case AudioApi::DirectSound: return "directsound";
+        case AudioApi::Asio: return "asio";
+        case AudioApi::WasapiShared:
+        default: return "wasapi_shared";
+    }
+}
+
+BitDepth parseBitDepth(int bits) {
+    if (bits == 16) return BitDepth::Int16;
+    if (bits == 32) return BitDepth::Float32;
+    return BitDepth::Int24;
+}
+
+json telemetryToJson(const EngineTelemetry& t) {
+    json tracks = json::array();
+    for (uint32_t i = 0; i < t.activeTrackCount && i < kMaxTelemetryTracks; ++i) {
+        const auto& m = t.trackMeters[i];
+        tracks.push_back({
+            {"trackId", m.trackId},
+            {"peakL", m.peakL},
+            {"peakR", m.peakR},
+            {"rmsL", m.rmsL},
+            {"rmsR", m.rmsR}
+        });
+    }
+
+    json wave = json::array();
+    for (size_t i = 0; i < kLiveWaveBins; ++i) {
+        const size_t idx = (t.liveWaveWritePos + i) % kLiveWaveBins;
+        wave.push_back({ t.liveWave[idx].minVal, t.liveWave[idx].maxVal });
+    }
+
+    return {
+        {"playheadSamples", t.playheadSamples},
+        {"sampleRate", t.sampleRate},
+        {"bufferSizeFrames", t.bufferSizeFrames},
+        {"isPlaying", t.isPlaying},
+        {"isRecording", t.isRecording},
+        {"isLooping", t.isLooping},
+        {"loopStartSamples", t.loopStartSamples},
+        {"loopEndSamples", t.loopEndSamples},
+        {"recordedFrames", t.recordedFrames},
+        {"masterPeakL", t.masterPeakL},
+        {"masterPeakR", t.masterPeakR},
+        {"masterRmsL", t.masterRmsL},
+        {"masterRmsR", t.masterRmsR},
+        {"masterClipping", t.masterClipping},
+        {"inputPeakL", t.inputPeakL},
+        {"inputPeakR", t.inputPeakR},
+        {"inputClipping", t.inputClipping},
+        {"deviceConnected", t.deviceConnected},
+        {"audioCpuLoadPercent", t.audioCpuLoadPercent},
+        {"estimatedLatencyMs", t.estimatedLatencyMs},
+        {"xrunCount", t.xrunCount},
+        {"trackMeters", tracks},
+        {"liveWave", wave}
+    };
+}
+
+} // namespace
+
+LocalRpcServer::LocalRpcServer(AudioEngine& engine) : engine_(engine) {}
+
+LocalRpcServer::~LocalRpcServer() {
+    requestShutdown();
+#ifdef _WIN32
+    if (listenSocket_ != INVALID_SOCKET) {
+        closesocket(static_cast<SOCKET>(listenSocket_));
+        listenSocket_ = INVALID_SOCKET;
+    }
+    WSACleanup();
+#endif
+}
+
+std::string LocalRpcServer::generateSessionToken() {
+    std::array<uint8_t, 32> bytes{};
+#ifdef _WIN32
+    BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+#endif
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (uint8_t b : bytes) {
+        out.push_back(kHex[(b >> 4) & 0xF]);
+        out.push_back(kHex[b & 0xF]);
+    }
+    return out;
+}
+
+bool LocalRpcServer::start(std::string& errorOut) {
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        errorOut = "WSAStartup failed.";
+        return false;
+    }
+
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        errorOut = "Failed to create TCP listen socket.";
+        return false;
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(0);
+
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        closesocket(s);
+        errorOut = "Failed to bind loopback TCP socket.";
+        return false;
+    }
+
+    int addrLen = sizeof(addr);
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &addrLen) == SOCKET_ERROR) {
+        closesocket(s);
+        errorOut = "getsockname failed.";
+        return false;
+    }
+
+    if (listen(s, 8) == SOCKET_ERROR) {
+        closesocket(s);
+        errorOut = "listen failed.";
+        return false;
+    }
+
+    port_ = ntohs(addr.sin_port);
+    token_ = generateSessionToken();
+    listenSocket_ = static_cast<uintptr_t>(s);
+    return true;
+#else
+    errorOut = "Unsupported OS";
+    return false;
+#endif
+}
+
+void LocalRpcServer::requestShutdown() {
+    shutdownRequested_.store(true, std::memory_order_release);
+#ifdef _WIN32
+    if (listenSocket_ != INVALID_SOCKET) {
+        closesocket(static_cast<SOCKET>(listenSocket_));
+        listenSocket_ = INVALID_SOCKET;
+    }
+#endif
+}
+
+void LocalRpcServer::runUntilShutdown() {
+    json ready = {
+        {"ready", true},
+        {"port", port_},
+        {"token", token_},
+        {"version", "0.1.0"}
+    };
+    std::cout << ready.dump() << std::endl;
+    std::cout.flush();
+
+#ifdef _WIN32
+    std::vector<std::thread> workers;
+    while (!shutdownRequested_.load(std::memory_order_acquire)) {
+        SOCKET ls = static_cast<SOCKET>(listenSocket_);
+        if (ls == INVALID_SOCKET) break;
+        SOCKET client = accept(ls, nullptr, nullptr);
+        if (client == INVALID_SOCKET) {
+            if (shutdownRequested_.load(std::memory_order_acquire)) break;
+            continue;
+        }
+
+        workers.emplace_back([this, client]() {
+            std::string buffer;
+            char chunk[4096];
+            while (!shutdownRequested_.load(std::memory_order_acquire)) {
+                const int recvd = recv(client, chunk, sizeof(chunk), 0);
+                if (recvd <= 0) break;
+                buffer.append(chunk, static_cast<size_t>(recvd));
+
+                size_t nl = std::string::npos;
+                while ((nl = buffer.find('\n')) != std::string::npos) {
+                    std::string line = buffer.substr(0, nl);
+                    buffer.erase(0, nl + 1);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.empty()) continue;
+
+                    std::string reply = handleRequestLine(line);
+                    reply.push_back('\n');
+                    send(client, reply.data(), static_cast<int>(reply.size()), 0);
+                }
+            }
+            closesocket(client);
+        });
+    }
+
+    for (auto& t : workers) {
+        if (t.joinable()) t.join();
+    }
+#endif
+}
+
+std::string LocalRpcServer::handleRequestLine(const std::string& line) {
+    json req;
+    try {
+        req = json::parse(line);
+    } catch (const std::exception& e) {
+        return json({{"id", nullptr}, {"ok", false}, {"error", {{"code", "parse_error"}, {"message", e.what()}}}}).dump();
+    }
+
+    const json id = req.contains("id") ? req["id"] : json(nullptr);
+    const std::string tok = req.value("token", "");
+    if (tok != token_) {
+        return json({{"id", id}, {"ok", false}, {"error", {{"code", "unauthorized"}, {"message", "Invalid session token"}}}}).dump();
+    }
+
+    const std::string method = req.value("method", "");
+    const json params = req.contains("params") && req["params"].is_object() ? req["params"] : json::object();
+
+    auto okResp = [&](const json& res) {
+        return json({{"id", id}, {"ok", true}, {"result", res}}).dump();
+    };
+    auto errResp = [&](const std::string& code, const std::string& msg) {
+        return json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}).dump();
+    };
+
+    try {
+        if (method == "engine.ping") {
+            return okResp({{"pong", true}, {"version", "0.1.0"}});
+        }
+        if (method == "engine.shutdown") {
+            requestShutdown();
+            return okResp({{"shuttingDown", true}});
+        }
+        if (method == "telemetry.get") {
+            return okResp(telemetryToJson(engine_.getTelemetry()));
+        }
+        if (method == "device.list") {
+            const AudioApi api = parseApi(params.value("api", "wasapi_shared"));
+            const auto res = engine_.listDevices(api);
+            json inputs = json::array();
+            for (const auto& d : res.inputs) {
+                inputs.push_back({{"id", d.id}, {"name", d.name}, {"api", apiToString(d.api)}, {"isDefault", d.isDefault}, {"maxChannels", d.maxChannels}});
+            }
+            json outputs = json::array();
+            for (const auto& d : res.outputs) {
+                outputs.push_back({{"id", d.id}, {"name", d.name}, {"api", apiToString(d.api)}, {"isDefault", d.isDefault}, {"maxChannels", d.maxChannels}});
+            }
+            json asio = json::array();
+            for (const auto& a : res.asioDrivers) {
+                asio.push_back({{"name", a.name}, {"clsid", a.clsid}});
+            }
+            return okResp({
+                {"inputs", inputs},
+                {"outputs", outputs},
+                {"asioDrivers", asio},
+                {"asioSdkBound", res.asioSdkBound},
+                {"note", res.note}
+            });
+        }
+        if (method == "device.configure" || method == "device.test") {
+            AudioDeviceConfig cfg;
+            cfg.api = parseApi(params.value("api", "wasapi_shared"));
+            cfg.inputDeviceId = params.value("inputDeviceId", "");
+            cfg.outputDeviceId = params.value("outputDeviceId", "");
+            cfg.sampleRate = params.value("sampleRate", 48000u);
+            cfg.bufferSizeFrames = params.value("bufferSizeFrames", 256u);
+            cfg.inputChannels = params.value("inputChannels", 1u);
+            cfg.outputChannels = params.value("outputChannels", 2u);
+            cfg.enableInput = params.value("enableInput", true);
+
+            if (method == "device.configure") {
+                std::string err;
+                if (!engine_.configureDevice(cfg, err)) {
+                    return errResp("device_error", err);
+                }
+                return okResp({{"configured", true}, {"latencyMs", engine_.getTelemetry().estimatedLatencyMs}});
+            } else {
+                const auto tr = engine_.testDevice(cfg);
+                return okResp({
+                    {"ok", tr.ok},
+                    {"api", apiToString(tr.api)},
+                    {"sampleRate", tr.sampleRate},
+                    {"bufferSizeFrames", tr.bufferSizeFrames},
+                    {"measuredLatencyMs", tr.measuredLatencyMs},
+                    {"avgCallbackIntervalMs", tr.avgCallbackIntervalMs},
+                    {"maxJitterMs", tr.maxJitterMs},
+                    {"callbacksObserved", tr.callbacksObserved},
+                    {"xrunsObserved", tr.xrunsObserved},
+                    {"recommendation", tr.recommendation},
+                    {"errorMessage", tr.errorMessage}
+                });
+            }
+        }
+        if (method == "transport.play") {
+            engine_.play();
+            return okResp({{"isPlaying", true}});
+        }
+        if (method == "transport.pause") {
+            engine_.pause();
+            return okResp({{"isPlaying", false}});
+        }
+        if (method == "transport.stop") {
+            engine_.stop();
+            return okResp({{"isPlaying", false}, {"playheadSamples", 0}});
+        }
+        if (method == "transport.seek") {
+            engine_.seek(params.value("samplePos", int64_t{0}));
+            return okResp({{"playheadSamples", engine_.getTelemetry().playheadSamples}});
+        }
+        if (method == "transport.setLoop") {
+            engine_.setLoop(
+                params.value("enabled", false),
+                params.value("startSamples", int64_t{0}),
+                params.value("endSamples", int64_t{0})
+            );
+            return okResp({{"updated", true}});
+        }
+        if (method == "transport.setMetronome") {
+            engine_.setMetronome(
+                params.value("enabled", false),
+                params.value("volumeDb", -6.0f),
+                params.value("tempoBpm", 120.0)
+            );
+            return okResp({{"updated", true}});
+        }
+        if (method == "record.start") {
+            const std::string wavPath = params.value("outputPath", "");
+            const uint64_t trackId = params.value("trackId", uint64_t{0});
+            std::string err;
+            if (!engine_.startRecording(wavPath, trackId, err)) {
+                return errResp("record_error", err);
+            }
+            return okResp({{"recording", true}, {"outputPath", wavPath}});
+        }
+        if (method == "record.stop") {
+            const bool loadSource = params.value("loadIntoSourceCache", true);
+            const std::string newSourceId = params.value("sourceId", "");
+            const auto res = engine_.stopRecording(loadSource, newSourceId);
+            if (!res.ok) return errResp("record_stop_error", res.errorMessage);
+            return okResp({
+                {"filePath", res.filePath},
+                {"framesWritten", res.framesWritten},
+                {"droppedFrames", res.droppedFrames}
+            });
+        }
+        if (method == "audio.loadSource") {
+            const std::string sourceId = params.value("sourceId", "");
+            const std::string filePath = params.value("filePath", "");
+            std::string err;
+            size_t frames = 0;
+            uint32_t origRate = 0;
+            if (!engine_.loadSource(sourceId, filePath, err, frames, origRate)) {
+                return errResp("load_source_error", err);
+            }
+            return okResp({{"sourceId", sourceId}, {"frameCount", frames}, {"originalSampleRate", origRate}});
+        }
+        if (method == "audio.getPeaks") {
+            const std::string sourceId = params.value("sourceId", "");
+            const int64_t startSample = params.value("startSample", int64_t{0});
+            const int64_t endSample = params.value("endSample", int64_t{-1});
+            const uint32_t numBins = params.value("numBins", 512u);
+            std::vector<PeakPair> peaks;
+            if (!engine_.getPeaks(sourceId, startSample, endSample, numBins, peaks)) {
+                return errResp("source_not_found", "Source not loaded: " + sourceId);
+            }
+            json arr = json::array();
+            for (const auto& p : peaks) {
+                arr.push_back({ p.min, p.max });
+            }
+            return okResp({{"peaks", arr}});
+        }
+        if (method == "project.syncGraph") {
+            const uint32_t sr = params.value("sampleRate", 48000u);
+            const double bpm = params.value("tempoBpm", 120.0);
+            const bool metroOn = params.value("metronomeEnabled", false);
+            const float metroDb = params.value("metronomeVolumeDb", -6.0f);
+            const bool loopOn = params.value("loopEnabled", false);
+            const int64_t loopStart = params.value("loopStartSamples", int64_t{0});
+            const int64_t loopEnd = params.value("loopEndSamples", int64_t{0});
+            const float masterDb = params.value("masterVolumeDb", 0.0f);
+
+            std::vector<TrackState> tracks;
+            if (params.contains("tracks") && params["tracks"].is_array()) {
+                for (const auto& tj : params["tracks"]) {
+                    TrackState t;
+                    t.id = tj.value("id", uint64_t{0});
+                    t.name = tj.value("name", "");
+                    t.volumeDb = tj.value("volumeDb", 0.0f);
+                    t.pan = tj.value("pan", 0.0f);
+                    t.mute = tj.value("mute", false);
+                    t.solo = tj.value("solo", false);
+                    t.armed = tj.value("armed", false);
+                    t.monitorInput = tj.value("monitorInput", false);
+                    t.inputGainDb = tj.value("inputGainDb", 0.0f);
+                    if (tj.contains("clips") && tj["clips"].is_array()) {
+                        for (const auto& cj : tj["clips"]) {
+                            AudioClip c;
+                            c.id = cj.value("id", uint64_t{0});
+                            c.sourceId = cj.value("sourceId", "");
+                            c.sourceOffsetSamples = cj.value("sourceOffsetSamples", int64_t{0});
+                            c.timelineStartSamples = cj.value("timelineStartSamples", int64_t{0});
+                            c.durationSamples = cj.value("durationSamples", int64_t{0});
+                            c.gainDb = cj.value("gainDb", 0.0f);
+                            c.fadeInSamples = cj.value("fadeInSamples", int64_t{0});
+                            c.fadeOutSamples = cj.value("fadeOutSamples", int64_t{0});
+                            c.fadeCurve = (cj.value("fadeCurve", "equal_power") == "linear")
+                                ? ClipFadeCurve::Linear
+                                : ClipFadeCurve::EqualPower;
+                            c.muted = cj.value("muted", false);
+                            t.clips.push_back(std::move(c));
+                        }
+                    }
+                    tracks.push_back(std::move(t));
+                }
+            }
+
+            engine_.updateProjectGraph(sr, bpm, metroOn, metroDb, loopOn, loopStart, loopEnd, masterDb, std::move(tracks));
+            return okResp({{"synced", true}});
+        }
+        if (method == "audio.exportWav") {
+            ExportWavRequest er;
+            er.outputPath = params.value("outputPath", "");
+            er.sampleRate = params.value("sampleRate", 48000u);
+            er.bitDepth = parseBitDepth(params.value("bitDepth", 24));
+            er.channels = params.value("channels", 2u);
+            er.applyDither = params.value("applyDither", true);
+            er.startSample = params.value("startSample", int64_t{0});
+            er.endSample = params.value("endSample", int64_t{-1});
+
+            const auto res = engine_.exportWav(er, nullptr);
+            if (!res.ok) return errResp("export_error", res.errorMessage);
+            return okResp({
+                {"outputPath", res.outputPath},
+                {"framesExported", res.framesExported},
+                {"durationSeconds", res.durationSeconds}
+            });
+        }
+        return errResp("unknown_method", "Unknown RPC method: " + method);
+    } catch (const std::exception& e) {
+        return errResp("internal_error", e.what());
+    }
+}
+
+} // namespace vb
