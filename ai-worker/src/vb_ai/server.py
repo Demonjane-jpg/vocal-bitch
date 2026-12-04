@@ -24,7 +24,9 @@ from .backends.stem_separator import separate_stems
 from .downloader import remove_installed_model, start_model_download
 from .hardware import probe_hardware
 from .job_queue import JobQueue
+from .lora_manager import LoraManager, submit_lora_training
 from .model_manager import ModelManager
+from .producer_agent import ProducerAgent
 from .voice_profiles import (
     SYNTHETIC_VOCALISTS,
     VoiceProfileManager,
@@ -115,14 +117,40 @@ class CoverRemixBody(BaseModel):
     acknowledge_non_commercial: bool = False
 
 
+class LoraCreateBody(BaseModel):
+    name: str
+    base_model_id: str = "acestep-v15-xl-sft"
+    rights_confirmed: bool = False
+    owner_declaration: str = ""
+    style_tags: Optional[list[str]] = None
+
+
+class LoraAuditDatasetBody(BaseModel):
+    wav_paths: list[str]
+
+
+class LoraTrainBody(BaseModel):
+    epochs: int = 10
+    rank: int = 16
+    learning_rate: float = 1e-4
+
+
+class ProducerChatBody(BaseModel):
+    message: str
+    project_context: Optional[dict] = None
+
+
 def create_app(
     expected_token: str,
     model_manager: ModelManager | None = None,
     profile_manager: VoiceProfileManager | None = None,
+    lora_manager: LoraManager | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.4.0")
+    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.5.0")
     mgr = model_manager or ModelManager()
     profiles = profile_manager or VoiceProfileManager()
+    loras = lora_manager or LoraManager()
+    producer = ProducerAgent()
     jobs = JobQueue()
 
     def require_auth(authorization: Optional[str] = Header(default=None)) -> None:
@@ -131,7 +159,7 @@ def create_app(
 
     @app.get("/health")
     def health(_: None = Depends(require_auth)) -> dict:
-        return {"ok": True, "version": "0.4.0"}
+        return {"ok": True, "version": "0.5.0"}
 
     @app.get("/hardware")
     def hardware(_: None = Depends(require_auth)) -> dict:
@@ -338,6 +366,77 @@ def create_app(
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/lora")
+    def list_lora_projects(_: None = Depends(require_auth)) -> dict:
+        return {"lora_dir": str(loras.lora_dir), "projects": loras.list_projects()}
+
+    @app.post("/lora")
+    def create_lora_project(body: LoraCreateBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            proj = loras.create_project(
+                name=body.name,
+                base_model_id=body.base_model_id,
+                rights_confirmed=body.rights_confirmed,
+                owner_declaration=body.owner_declaration,
+                style_tags=body.style_tags,
+            )
+            return {"project": proj}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/lora/{project_id}/audit-dataset")
+    def audit_lora(project_id: str, body: LoraAuditDatasetBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            updated = loras.attach_dataset_audit(project_id, body.wav_paths)
+            return {"project": updated}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/lora/{project_id}/train")
+    async def train_lora(project_id: str, body: LoraTrainBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return submit_lora_training(
+                mgr=mgr,
+                jobs=jobs,
+                lora_mgr=loras,
+                project_id=project_id,
+                epochs=body.epochs,
+                rank=body.rank,
+                learning_rate=body.learning_rate,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/lora/{project_id}")
+    def delete_lora(project_id: str, _: None = Depends(require_auth)) -> dict:
+        if not loras.delete_project(project_id):
+            raise HTTPException(status_code=404, detail="LoRA project not found")
+        return {"removed": True}
+
+    @app.post("/producer/chat")
+    def producer_chat(body: ProducerChatBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return producer.chat(body.message, body.project_context)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/producer/history")
+    def producer_history(_: None = Depends(require_auth)) -> dict:
+        return {"history": producer.get_history()}
+
+    @app.delete("/producer/history")
+    def producer_clear(_: None = Depends(require_auth)) -> dict:
+        producer.clear_history()
+        return {"cleared": True}
+
     return app
 
 
@@ -349,7 +448,7 @@ def main() -> None:
     sock.close()
 
     app = create_app(token)
-    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.4.0"}), flush=True)
+    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.5.0"}), flush=True)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 

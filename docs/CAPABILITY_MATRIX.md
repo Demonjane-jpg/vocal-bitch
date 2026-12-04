@@ -19,8 +19,8 @@
 | Song Extension, Continuation & Section Inpainting | Suno Studio 2.0 | Partially implemented | Stage 4 (`AiRemixStudioWidget`, `submit_song_extension`, `submit_section_inpaint`, `/generate/extend`, `/generate/inpaint` w/ honest weight & license gates verified in `pytest` & E2E) |
 | Covers, Remixes & Multi-Reference Mashups | Suno v6 / Studio 2.0 | Partially implemented | Stage 4 (`submit_cover_remix`, `/generate/cover`, `MasteringWidget` Reference A/B audition verified) |
 | Native & Extracted Multitrack Stems | Suno Studio 2.0 | Implemented with documented limitations | Stage 4 (`stem_separator.py` local offline `dsp_fast` 4-stem WAV separator & `StemSeparatorWidget` track loader verified; neural `bs_roformer` awaits weight download + `audio-separator`) |
-| Custom Artist Model LoRA Fine-Tuning | Custom Models | Planned | Stage 5 (Milestone E) |
-| Conversational AI Producer (Validated DAW + Gen Actions) | Studio Assistant | Planned | Stage 5 (Milestone E) |
+| Custom Artist Model LoRA Fine-Tuning | Custom Models | Partially implemented | Stage 5 (`LoraManager` w/ mandatory rights attestation HTTP 403, SHA-256 WAV dataset auditor, `LoraStudioWidget`, honest base-model weight & trainer package gates verified) |
+| Conversational AI Producer (Validated DAW + Gen Actions) | Studio Assistant | Implemented with documented limitations | Stage 5 (`ProducerAgent` + `AiProducerWidget` executing undoable preset/tempo/key/track/widget/diagnostics actions verified; rule/NLP planner works offline, optional local LLM hookable later) |
 | AI Sound, Loop & Sample Generation | Sounds | Planned | Stage 6 (Milestone F) |
 | AI Speech & Spoken Performance | Speech | Planned | Stage 6 (Milestone F) |
 | Generative MIDI & Audio-to-MIDI | Studio 2.0 MIDI | Planned | Stage 6 (Milestone F) |

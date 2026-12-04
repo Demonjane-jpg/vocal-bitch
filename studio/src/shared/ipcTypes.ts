@@ -145,6 +145,21 @@ export interface VbDesktopApi {
   }>;
   prepareRecordingPath: (projectDir: string | null, trackName: string) => Promise<{ filePath: string; relativePath: string; sourceId: string }>;
   exportWavDialog: (defaultName: string) => Promise<string | null>;
+  exportPortablePackageDialog: (
+    project: ProjectData,
+    projectDir: string | null
+  ) => Promise<{ packageDir: string; assetCount: number; manifestPath: string } | null>;
+  importPortablePackageDialog: () => Promise<{
+    project: ProjectData;
+    projectDir: string;
+    integrity: { ok: boolean; missingAssets: string[]; corruptedAssets: string[]; verifiedCount: number };
+  } | null>;
+  validateProjectIntegrity: (projectDir: string | null) => Promise<{
+    ok: boolean;
+    missingAssets: string[];
+    corruptedAssets: string[];
+    verifiedCount: number;
+  }>;
 
   // Workspace Presets
   listWorkspacePresets: () => Promise<WorkspacePresetFile[]>;

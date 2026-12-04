@@ -455,6 +455,20 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
         }
         return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
     }
+    if (method == "vocal.generateWarmupWav") {
+        WarmupConfig cfg;
+        cfg.rootMidi = params.value("rootMidi", 60);
+        cfg.pattern = params.value("pattern", "five_tone");
+        cfg.tempoBpm = params.value("tempoBpm", 100.0);
+        cfg.sampleRate = params.value("sampleRate", 48000u);
+        const std::string outputPath = params.value("outputPath", "");
+        size_t framesOut = 0;
+        std::string err;
+        if (!engine_.generateWarmupWav(cfg, outputPath, framesOut, err)) {
+            return errResp("warmup_error", err);
+        }
+        return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
+    }
     return errResp("unknown_method", "Unknown vocal RPC method: " + method);
 }
 

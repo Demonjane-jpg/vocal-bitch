@@ -350,6 +350,7 @@ export class ProjectStore {
 
   public setTransportSettings(patch: {
     tempoBpm?: number;
+    musicalKey?: string;
     metronomeEnabled?: boolean;
     metronomeVolumeDb?: number;
     loopEnabled?: boolean;

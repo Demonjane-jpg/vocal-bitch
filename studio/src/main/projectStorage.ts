@@ -2,6 +2,13 @@ import { app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { ProjectData } from '../shared/projectTypes';
+export {
+  exportPortablePackage,
+  importPortablePackage,
+  validateProjectIntegrity,
+  type PackageManifest,
+  type ProjectIntegrityReport
+} from './portablePackage';
 
 export function ensureProjectDirs(projectDir: string): void {
   fs.mkdirSync(projectDir, { recursive: true });

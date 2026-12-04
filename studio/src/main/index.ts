@@ -11,8 +11,11 @@ import {
   buildRecordingTargetPath,
   clearSessionLock,
   copyImportedAudioToProject,
+  exportPortablePackage,
+  importPortablePackage,
   loadProjectBundle,
-  saveProjectBundle
+  saveProjectBundle,
+  validateProjectIntegrity
 } from './projectStorage';
 import {
   deleteWorkspacePresetFile,
@@ -165,6 +168,47 @@ function registerIpc(): void {
     });
     if (res.canceled || !res.filePath) return null;
     return res.filePath;
+  });
+
+  ipcMain.handle(
+    'vb:project:exportPortable',
+    async (_e, project, projectDir: string | null) => {
+      const res = await dialog.showSaveDialog({
+        title: 'Export Portable Vocal Bitch Package (.vbpkg)',
+        defaultPath: path.join(app.getPath('documents'), `${project.name || 'VocalProject'}.vbpkg`),
+        properties: ['createDirectory']
+      });
+      if (res.canceled || !res.filePath) return null;
+      return exportPortablePackage(project, projectDir, res.filePath);
+    }
+  );
+
+  ipcMain.handle('vb:project:importPortable', async () => {
+    const pickPkg = await dialog.showOpenDialog({
+      title: 'Select Portable Vocal Bitch Package (.vbpkg folder)',
+      properties: ['openDirectory']
+    });
+    if (pickPkg.canceled || pickPkg.filePaths.length === 0) return null;
+    const pkgDir = pickPkg.filePaths[0];
+    const destPick = await dialog.showOpenDialog({
+      title: 'Choose Destination Folder for Imported Project',
+      properties: ['openDirectory', 'createDirectory']
+    });
+    if (destPick.canceled || destPick.filePaths.length === 0) return null;
+    const targetDir = path.join(destPick.filePaths[0], `${path.basename(pkgDir, '.vbpkg')}.vbproj`);
+    const imported = importPortablePackage(pkgDir, targetDir);
+    clearSessionLock(sharedState.projectDir);
+    sharedState.project = imported.project;
+    sharedState.projectDir = targetDir;
+    sharedState.isDirty = false;
+    return { project: imported.project, projectDir: targetDir, integrity: imported.integrity };
+  });
+
+  ipcMain.handle('vb:project:validateIntegrity', (_e, projectDir: string | null) => {
+    if (!projectDir) {
+      return { ok: false, missingAssets: ['Project not saved to disk yet'], corruptedAssets: [], verifiedCount: 0 };
+    }
+    return validateProjectIntegrity(projectDir);
   });
 
   ipcMain.handle('vb:workspace:listPresets', () => listSavedWorkspacePresets());

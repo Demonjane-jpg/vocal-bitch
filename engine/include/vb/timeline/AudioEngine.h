@@ -6,6 +6,7 @@
 #include "vb/dsp/SpectralNoiseReducer.h"
 #include "vb/hal/AudioDeviceManager.h"
 #include "vb/pitch/PitchDetector.h"
+#include "vb/pitch/PracticeTuner.h"
 #include "vb/pitch/VocalHarmonyEngine.h"
 #include "vb/pitch/VocalPitchProcessor.h"
 #include "vb/pitch/VocalTimeStretcher.h"
@@ -122,6 +123,14 @@ public:
     // Stage 4 Mastering & Song Diagnostics
     bool analyzeSongSource(const std::string& sourceId, SongAnalysisResult& out, std::string& errorOut);
     bool measureMixLoudness(SongAnalysisResult& out, std::string& errorOut);
+
+    // Stage 5 Vocal Practice Warm-Up Synthesizer
+    bool generateWarmupWav(
+        const WarmupConfig& cfg,
+        const std::string& outputPath,
+        size_t& framesOut,
+        std::string& errorOut
+    );
 
     // Graph synchronization (called on control thread; swaps atomically into RT thread)
     void updateProjectGraph(

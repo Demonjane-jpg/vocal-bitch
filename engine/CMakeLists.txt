@@ -23,6 +23,7 @@ add_library(vb_engine_core STATIC
     src/dsp/MasteringChain.cpp
     src/dsp/SongAnalyzer.cpp
     src/pitch/PitchDetector.cpp
+    src/pitch/PracticeTuner.cpp
     src/pitch/VocalPitchProcessor.cpp
     src/pitch/VocalTimeStretcher.cpp
     src/pitch/VocalHarmonyEngine.cpp
@@ -89,6 +90,7 @@ add_executable(vb_engine_tests
     tests/test_dsp_effects.cpp
     tests/test_pitch_and_harmony.cpp
     tests/test_mastering_and_routing.cpp
+    tests/test_practice_tuner.cpp
 )
 target_link_libraries(vb_engine_tests PRIVATE vb_engine_core Catch2::Catch2WithMain)
 if (MSVC)

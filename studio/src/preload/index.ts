@@ -50,6 +50,10 @@ const api: VbDesktopApi = {
   prepareRecordingPath: (projectDir, trackName) =>
     ipcRenderer.invoke('vb:project:prepareRecordingPath', projectDir, trackName),
   exportWavDialog: (defaultName) => ipcRenderer.invoke('vb:project:exportWavDialog', defaultName),
+  exportPortablePackageDialog: (project, projectDir) =>
+    ipcRenderer.invoke('vb:project:exportPortable', project, projectDir),
+  importPortablePackageDialog: () => ipcRenderer.invoke('vb:project:importPortable'),
+  validateProjectIntegrity: (projectDir) => ipcRenderer.invoke('vb:project:validateIntegrity', projectDir),
 
   listWorkspacePresets: () => ipcRenderer.invoke('vb:workspace:listPresets'),
   saveWorkspacePreset: (preset) => ipcRenderer.invoke('vb:workspace:savePreset', preset),

@@ -3,19 +3,23 @@ import {
   Activity,
   AudioWaveform,
   BookOpen,
+  Bot,
   Brush,
   Cpu,
   Download,
   FileText,
+  FolderArchive,
   HardDrive,
   Headphones,
   Layers,
   LayoutGrid,
   Mic,
   Music,
+  Music2,
   Palette,
   Play,
   RefreshCw,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Split,
@@ -37,6 +41,10 @@ import { AiRemixStudioWidget } from '../widgets/AiRemixStudioWidget';
 import { TakeCompWidget } from '../widgets/TakeCompWidget';
 import { LyricsWidget } from '../widgets/LyricsWidget';
 import { AiGenerateWidget } from '../widgets/AiGenerateWidget';
+import { AiProducerWidget } from '../widgets/AiProducerWidget';
+import { LoraStudioWidget } from '../widgets/LoraStudioWidget';
+import { VocalPracticeWidget } from '../widgets/VocalPracticeWidget';
+import { ProjectTemplatesWidget } from '../widgets/ProjectTemplatesWidget';
 import { ModelManagerWidget } from '../widgets/ModelManagerWidget';
 import { PitchEditorWidget } from '../widgets/PitchEditorWidget';
 import { HarmonyDoublerWidget } from '../widgets/HarmonyDoublerWidget';
@@ -306,6 +314,46 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
     allowMultiple: false,
     defaultComplexity: 'standard',
     render: (p) => <ShortcutsAndGuideWidget {...p} />
+  },
+  ai_producer: {
+    type: 'ai_producer',
+    title: 'AI Producer Assistant',
+    category: 'Technical',
+    description: 'Conversational co-producer recommending validated preset, tempo/key, and workflow actions.',
+    icon: <Bot size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <AiProducerWidget {...p} />
+  },
+  lora_studio: {
+    type: 'lora_studio',
+    title: 'Artist LoRA Studio',
+    category: 'Technical',
+    description: 'Rights-attested LoRA style project manager, SHA-256 dataset auditor, and training gate.',
+    icon: <ShieldCheck size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <LoraStudioWidget {...p} />
+  },
+  vocal_practice: {
+    type: 'vocal_practice',
+    title: 'Vocal Practice & Guide',
+    category: 'Recording',
+    description: 'Warm-up scale guide synthesizer and beginner vocal song production checklist.',
+    icon: <Music2 size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <VocalPracticeWidget {...p} />
+  },
+  project_templates: {
+    type: 'project_templates',
+    title: 'Templates & Portable .vbpkg',
+    category: 'Workspace',
+    description: 'Start from genre templates and export/import SHA-256 verified portable project bundles.',
+    icon: <FolderArchive size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <ProjectTemplatesWidget {...p} />
   }
 };
 

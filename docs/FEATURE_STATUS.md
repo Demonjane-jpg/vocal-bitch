@@ -10,7 +10,7 @@
 | §4.1 | ASIO Driver Support | Partially implemented | Installed ASIO drivers discovered via Windows Registry (`HKLM\SOFTWARE\ASIO`); full ASIO streaming requires optional Steinberg ASIO SDK build binding (`IAudioBackend` hook ready) |
 | §4.2–4.3 | 32-bit Float Internal Engine, 64-bit Master Summing, Multi-Rate Support (44.1–192 kHz) | Fully implemented | Verified in `TimelineRenderer` & `WavIO` Catch2 DSP tests (±1e-4 gain/pan/fade & 48k→44.1k resampling) |
 | §4.3 | Simultaneous Multitrack Playback & Recording, Software Monitoring | Implemented awaiting validation | Lock-free RCU `EngineSnapshot` & SPSC `CrashSafeRecorder` passed unit tests; live duplex mic-to-speaker listening pending manual UI session |
-| §5–5.1 | Project Management (`.vbproj`, Atomic Save, Autosave, Backups, Crash Recovery) | Implemented awaiting validation | Schema & round-trip tested in `persistence.test.ts`; interactive Electron dialog flow awaiting manual check |
+| §5–5.1 | Project Management (`.vbproj`, Portable `.vbpkg` Bundles, SHA-256 Integrity Check, Templates, Backups, Crash Recovery) | Fully implemented | `portablePackage.ts` (SHA-256 bundle export/import + tamper detection), 6 `PROJECT_TEMPLATES`, `ProjectTemplatesWidget` verified in `stage5Features.test.ts` (`.vbproj` UI dialog awaiting manual check) |
 | §6.1–6.3 | Multitrack Track Types, Transport, Metronome, Monitoring, Input Metering | Implemented awaiting validation | Wired across `vb-engine` and Stage 1 widgets |
 | §6.4 | Intelligent Recording Problem Detection (hum, clipping, phase, sibilance, loudness) | Fully implemented | `SongAnalyzer` (50/60 Hz Goertzel hum ratio, digital clip count, stereo correlation, 5–16 kHz sibilance, LUFS) + `SongAnalyzerWidget` verified via Catch2 (`21/21`) & `verify-stage4-e2e.ps1` |
 | §7–7.2 | Take Management & Non-Destructive Vocal Comping | Fully implemented | `TakeCompWidget`, `audio.analyzeClipMetrics`, phrase crossfade comping (`stage2Features.test.ts` verified) |
@@ -24,16 +24,16 @@
 | §19 | Lyrics Editor, Sections, Syllables, Rhyme Finder, LRC Sync & Teleprompter | Fully implemented | `LyricsWidget`, `lyric_tools.py`, `stage2Features.test.ts` & `test_stage2_generation.py` verified |
 | §24 | WAV, FLAC (24-bit) & OGG Vorbis Export + LUFS Normalization; MP3/AAC (ffmpeg gate) | Fully implemented | `audio.exportMastered` (`-14.00 LUFS` exact normalization + ceiling limiter) & `audio_export.py` (built-in WAV/FLAC/OGG via libsndfile; honest `ffmpeg_not_installed` gate for MP3/AAC) verified |
 | §24 Note | Native built-in MP3/AAC encoding without external FFmpeg | Blocked / Optional external tool | Uses `ffmpeg` on PATH if present; lossless FLAC & OGG Vorbis work natively offline |
-| §25–27, §33–35 | MIDI, Sample Library, Presets, Practice, Live Mode, Batch | Planned | Stage 4–6 |
-| §28–30 | AI Model Manager, Real Hardware/Resource Monitor, Job Queue | Fully implemented | Verified via `pytest` (8/8) & live RTX 4090 NVML + E2E |
+| §25–27, §33–35 | Vocal Practice Warm-Up Synthesizer, Guided Checklist & Project Templates | Fully implemented | `PracticeTuner` (`vocal.generateWarmupWav` verified via `22/22` Catch2 & Stage 5 E2E tracking 9/9 notes), `VocalPracticeWidget` & `ProjectTemplatesWidget` |
+| §28–30 | AI Model Manager, Real Hardware/Resource Monitor, Job Queue | Fully implemented | Verified via `pytest` (11/11) & live RTX 4090 NVML + E2E |
 | §31–32 | Keyboard Shortcuts, Conflict Detection & Vocal Production Glossary | Fully implemented | `ShortcutsAndGuideWidget` + `findShortcutConflicts` verified in `stage3Features.test.ts` |
-| §36–39 | Local-First Privacy, Modularity, Automated Tests | Fully implemented | Zero cloud dependencies; Catch2 (21/21), Vitest (22/22), Pytest (9/9), Stage 1–4 E2E passed |
+| §36–39 | Local-First Privacy, Modularity, Automated Tests | Fully implemented | Zero cloud dependencies; Catch2 (22/22), Vitest (25/25), Pytest (11/11), Stage 1–5 E2E passed |
 
 ## Dynamic Workspace & UI/UX Specification (`README (1).md` Sections 1–53)
 
 | UI Spec Section | Feature Area | Status | Notes |
 | --- | --- | --- | --- |
-| §1–6 | Modular Application Shell, Widget Registry, Universal Widget Title Bars | Implemented awaiting validation | 24 widgets registered (`electron-vite build` clean); awaiting interactive multi-monitor desktop check |
+| §1–6 | Modular Application Shell, Widget Registry, Universal Widget Title Bars | Implemented awaiting validation | 28 widgets registered (`electron-vite build` clean); awaiting interactive multi-monitor desktop check |
 | §7–10 | Internal Maximization, True Nested Fluid Docking & Automatic Reflow, Responsive Modes | Fully implemented | Verified in `layoutModel.test.ts` (nested splits/tabs, reflow, min-size clamp, maximize/restore) |
 | §11–15 | Internal Floating Panels, Native Multi-Monitor OS Windows + Disconnect Recovery, Minimize Shelf, Tab Groups | Implemented awaiting validation | `windowManager.ts` + `MinimizeShelf` + `FloatingLayer` + `customThemes` sync compiled; OS window drag awaiting manual check |
 | §16–22 | Widget Library, Edit Workspace Mode, Locking, Full/Partial Workspace Save/Merge, Default Presets, Layout Undo/Redo | Fully implemented | Verified in `undoIsolation.test.ts`, `persistence.test.ts`, & `stage2Features.test.ts` |
@@ -48,4 +48,5 @@
 | Milestone B | Core Song Gen Pipeline, HF Snapshot Downloader, License Gate, Lyric Tools | Partially implemented | `downloader.py`, `lyric_tools.py`, `music_router.py`, `AiGenerateWidget`, `ModelManagerWidget` verified; weight downloads on user trigger |
 | Milestone C | Consent-Gated Personal Voice Profiles, Acoustic F0 Profiling, Synthetic Vocalists, Seed-VC Gate | Partially implemented | `voice_profiles.py` (HTTP 403 without consent, `soundfile`/`numpy` F0/SNR profiling, 12 clean+harsh characters) & `VoiceProfileWidget` verified (`pytest` 8/8 + E2E); neural conversion execution gated on `seed-vc-singing` weights & Stage 4/6 runtime |
 | Milestone D | Stem Separation, Song Diagnostics, Song Extension, Inpainting & Cover Remix | Partially implemented | `stem_separator.py` (`dsp_fast` 4-stem + `bs_roformer` gate), `audio_export.py` (FLAC/OGG), `music_router.py` (`/generate/extend`, `/generate/inpaint`, `/generate/cover`), `StemSeparatorWidget`, `AiRemixStudioWidget`, `SongAnalyzerWidget` verified; neural generation & BS-RoFormer inference await downloaded weights |
-| Milestone E–G | Custom Artist LoRA, Conversational AI Producer, MIDI/Speech/Visuals | Planned | Scheduled across Stages 5–7 |
+| Milestone E | Custom Artist LoRA Studio, Dataset Auditor & Conversational AI Producer | Partially implemented | `lora_manager.py` (HTTP 403 rights gate, real SHA-256 WAV dataset auditor, honest `base_model_not_installed` gate), `producer_agent.py` (validated DAW/preset/BPM/key/lyric action planner), `LoraStudioWidget`, `AiProducerWidget` verified (`11/11` pytest & E2E); neural LoRA weights & GPU fine-tuning trainer await downloaded packages |
+| Milestone F–G | AI Sound/Loop/Speech/MIDI/Visuals & Final Optimization/Packaging | Planned | Scheduled across Stage 6 |

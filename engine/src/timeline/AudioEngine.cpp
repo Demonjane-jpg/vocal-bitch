@@ -389,6 +389,26 @@ bool AudioEngine::measureMixLoudness(SongAnalysisResult& out, std::string& error
     return true;
 }
 
+bool AudioEngine::generateWarmupWav(
+    const WarmupConfig& cfg,
+    const std::string& outputPath,
+    size_t& framesOut,
+    std::string& errorOut
+) {
+    const AudioBuffer buf = PracticeTuner::generateWarmupScale(cfg);
+    if (buf.empty()) {
+        errorOut = "Failed to synthesize warm-up scale.";
+        return false;
+    }
+    const WavWriteResult wr = writeWavFile(outputPath, buf, BitDepth::Int24, false);
+    if (!wr.ok) {
+        errorOut = wr.errorMessage;
+        return false;
+    }
+    framesOut = buf.frameCount;
+    return true;
+}
+
 void AudioEngine::updateProjectGraph(
     uint32_t sampleRate,
     double tempoBpm,
