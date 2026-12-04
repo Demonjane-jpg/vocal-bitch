@@ -27,6 +27,7 @@ add_library(vb_engine_core STATIC
     src/pitch/VocalPitchProcessor.cpp
     src/pitch/VocalTimeStretcher.cpp
     src/pitch/VocalHarmonyEngine.cpp
+    src/midi/MidiEngine.cpp
     src/io/WavIO.cpp
     src/io/CrashSafeRecorder.cpp
     src/io/WaveformCache.cpp
@@ -91,6 +92,7 @@ add_executable(vb_engine_tests
     tests/test_pitch_and_harmony.cpp
     tests/test_mastering_and_routing.cpp
     tests/test_practice_tuner.cpp
+    tests/test_midi_and_batch.cpp
 )
 target_link_libraries(vb_engine_tests PRIVATE vb_engine_core Catch2::Catch2WithMain)
 if (MSVC)

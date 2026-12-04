@@ -8,6 +8,7 @@ import {
   Cpu,
   Download,
   FileText,
+  Film,
   FolderArchive,
   HardDrive,
   Headphones,
@@ -18,6 +19,7 @@ import {
   Music2,
   Palette,
   Play,
+  Radio,
   RefreshCw,
   ShieldCheck,
   Sliders,
@@ -25,6 +27,7 @@ import {
   Split,
   UserCheck,
   Users,
+  Volume2,
   Wand2
 } from 'lucide-react';
 import type { WidgetComplexity, WidgetTypeId } from '../../shared/workspaceTypes';
@@ -45,6 +48,10 @@ import { AiProducerWidget } from '../widgets/AiProducerWidget';
 import { LoraStudioWidget } from '../widgets/LoraStudioWidget';
 import { VocalPracticeWidget } from '../widgets/VocalPracticeWidget';
 import { ProjectTemplatesWidget } from '../widgets/ProjectTemplatesWidget';
+import { MidiStudioWidget } from '../widgets/MidiStudioWidget';
+import { SoundSpeechWidget } from '../widgets/SoundSpeechWidget';
+import { LyricVisualsWidget } from '../widgets/LyricVisualsWidget';
+import { LivePerformanceWidget } from '../widgets/LivePerformanceWidget';
 import { ModelManagerWidget } from '../widgets/ModelManagerWidget';
 import { PitchEditorWidget } from '../widgets/PitchEditorWidget';
 import { HarmonyDoublerWidget } from '../widgets/HarmonyDoublerWidget';
@@ -354,6 +361,46 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
     allowMultiple: false,
     defaultComplexity: 'standard',
     render: (p) => <ProjectTemplatesWidget {...p} />
+  },
+  midi_studio: {
+    type: 'midi_studio',
+    title: 'MIDI & Synth Studio',
+    category: 'Editing',
+    description: 'Audio-to-MIDI transcription, SMF .mid export, and polyphonic piano/pad/bass synthesis.',
+    icon: <Music size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <MidiStudioWidget {...p} />
+  },
+  sound_speech_studio: {
+    type: 'sound_speech_studio',
+    title: 'SFX, Loops & Spoken TTS',
+    category: 'Technical',
+    description: 'Generate tempo-synced drum loops, risers, drones, and offline spoken tags.',
+    icon: <Volume2 size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <SoundSpeechWidget {...p} />
+  },
+  lyric_visuals: {
+    type: 'lyric_visuals',
+    title: 'Lyric & Audio Visualizer',
+    category: 'Workspace',
+    description: 'Real-time canvas visualizer synced to RMS/peak loudness & lyrics with PNG cover export.',
+    icon: <Film size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <LyricVisualsWidget {...p} />
+  },
+  live_performance: {
+    type: 'live_performance',
+    title: 'Live Stage Mode',
+    category: 'Recording',
+    description: 'High-contrast stage monitor, live mic clip bar, giant cue teleprompter & instant Stop.',
+    icon: <Radio size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <LivePerformanceWidget {...p} />
   }
 };
 

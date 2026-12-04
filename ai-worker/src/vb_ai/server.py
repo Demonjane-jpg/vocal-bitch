@@ -20,6 +20,11 @@ from .backends.music_router import (
     submit_song_extension,
     submit_song_generation,
 )
+from .backends.sound_and_speech import (
+    build_lyric_visual_timeline,
+    generate_sound_effect,
+    synthesize_speech,
+)
 from .backends.stem_separator import separate_stems
 from .downloader import remove_installed_model, start_model_download
 from .hardware import probe_hardware
@@ -140,13 +145,33 @@ class ProducerChatBody(BaseModel):
     project_context: Optional[dict] = None
 
 
+class SoundGenerateBody(BaseModel):
+    preset: str = "drum_loop"
+    duration_sec: float = 4.0
+    tempo_bpm: float = 120.0
+    output_path: str
+    mode: str = "procedural_dsp"
+
+
+class SpeechSynthesizeBody(BaseModel):
+    text: str
+    output_path: str
+    rate: int = 0
+    mode: str = "system_tts"
+
+
+class VisualTimelineBody(BaseModel):
+    wav_path: str
+    lyrics_text: str = ""
+
+
 def create_app(
     expected_token: str,
     model_manager: ModelManager | None = None,
     profile_manager: VoiceProfileManager | None = None,
     lora_manager: LoraManager | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.5.0")
+    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.6.0")
     mgr = model_manager or ModelManager()
     profiles = profile_manager or VoiceProfileManager()
     loras = lora_manager or LoraManager()
@@ -159,7 +184,7 @@ def create_app(
 
     @app.get("/health")
     def health(_: None = Depends(require_auth)) -> dict:
-        return {"ok": True, "version": "0.5.0"}
+        return {"ok": True, "version": "0.6.0"}
 
     @app.get("/hardware")
     def hardware(_: None = Depends(require_auth)) -> dict:
@@ -437,6 +462,42 @@ def create_app(
         producer.clear_history()
         return {"cleared": True}
 
+    @app.post("/sounds/generate")
+    def sounds_generate(body: SoundGenerateBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return generate_sound_effect(
+                mgr=mgr,
+                preset=body.preset,
+                duration_sec=body.duration_sec,
+                tempo_bpm=body.tempo_bpm,
+                output_path=body.output_path,
+                mode=body.mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/speech/synthesize")
+    def speech_synthesize(body: SpeechSynthesizeBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return synthesize_speech(
+                mgr=mgr,
+                text=body.text,
+                output_path=body.output_path,
+                rate=body.rate,
+                mode=body.mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/visuals/timeline")
+    def visuals_timeline(body: VisualTimelineBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return build_lyric_visual_timeline(wav_path=body.wav_path, lyrics_text=body.lyrics_text)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     return app
 
 
@@ -448,7 +509,7 @@ def main() -> None:
     sock.close()
 
     app = create_app(token)
-    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.5.0"}), flush=True)
+    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.6.0"}), flush=True)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 

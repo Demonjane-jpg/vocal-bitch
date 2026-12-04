@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 
 namespace vb {
 
@@ -406,6 +407,130 @@ bool AudioEngine::generateWarmupWav(
         return false;
     }
     framesOut = buf.frameCount;
+    return true;
+}
+
+bool AudioEngine::extractMidiFromSource(
+    const std::string& sourceId,
+    const std::string& outputMidiPath,
+    double tempoBpm,
+    std::vector<MidiNoteEvent>& notesOut,
+    std::string& errorOut
+) {
+    std::shared_ptr<const AudioBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        const auto it = sources_.find(sourceId);
+        if (it == sources_.end() || !it->second.buffer) {
+            errorOut = "Source not loaded: " + sourceId;
+            return false;
+        }
+        buf = it->second.buffer;
+    }
+    notesOut = MidiEngine::extractMidiFromAudio(*buf);
+    if (!outputMidiPath.empty()) {
+        return MidiEngine::writeStandardMidiFile(outputMidiPath, notesOut, tempoBpm, errorOut);
+    }
+    return true;
+}
+
+bool AudioEngine::renderMidiToWav(
+    const std::vector<MidiNoteEvent>& notes,
+    const std::string& instrument,
+    uint32_t sampleRate,
+    const std::string& outputPath,
+    size_t& framesOut,
+    std::string& errorOut
+) {
+    const AudioBuffer buf = MidiEngine::synthesizeMidiNotes(notes, instrument, sampleRate);
+    const WavWriteResult wr = writeWavFile(outputPath, buf, BitDepth::Int24, false);
+    if (!wr.ok) {
+        errorOut = wr.errorMessage;
+        return false;
+    }
+    framesOut = buf.frameCount;
+    return true;
+}
+
+bool AudioEngine::batchExportStems(
+    const std::string& outputDir,
+    uint32_t sampleRate,
+    BitDepth bitDepth,
+    float targetLufs,
+    std::vector<std::string>& exportedFilesOut,
+    std::string& errorOut
+) {
+    std::unique_ptr<EngineSnapshot> baseSnap;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        if (!currentOwnedSnapshot_) {
+            errorOut = "No project graph loaded.";
+            return false;
+        }
+        baseSnap = std::make_unique<EngineSnapshot>(*currentOwnedSnapshot_);
+    }
+
+    try {
+        std::filesystem::create_directories(outputDir);
+    } catch (const std::exception& e) {
+        errorOut = e.what();
+        return false;
+    }
+
+    exportedFilesOut.clear();
+    auto sanitizeName = [](const std::string& s) {
+        std::string clean;
+        clean.reserve(s.size());
+        for (char ch : s) {
+            const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+            clean.push_back(ok ? ch : '_');
+        }
+        return clean.empty() ? std::string("track") : clean;
+    };
+
+    // 1. Export each non-muted, non-reference track with clips isolated cleanly
+    for (const auto& tr : baseSnap->tracks) {
+        if (tr.isReference || tr.mute || tr.clips.empty()) continue;
+        EngineSnapshot stemSnap = *baseSnap;
+        stemSnap.referenceAuditionActive = false;
+        stemSnap.mastering = MasteringParams{}; // Dry-master bus stems keep track FX & sends cleanly
+        for (auto& st : stemSnap.tracks) {
+            if (!st.isReference) {
+                st.solo = (st.id == tr.id);
+                st.mute = (st.id != tr.id);
+            }
+        }
+        const std::string stemPath =
+            (std::filesystem::path(outputDir) / (sanitizeName(tr.name) + ".wav")).string();
+        ExportWavRequest req;
+        req.outputPath = stemPath;
+        req.sampleRate = sampleRate;
+        req.bitDepth = bitDepth;
+        req.channels = 2;
+        req.applyDither = (bitDepth == BitDepth::Int16);
+        const ExportWavResult res = OfflineRenderer::renderToWav(stemSnap, req, nullptr, nullptr);
+        if (res.ok) {
+            exportedFilesOut.push_back(stemPath);
+        }
+    }
+
+    // 2. Export full Master mix
+    const std::string masterPath = (std::filesystem::path(outputDir) / "MASTER.wav").string();
+    ExportWavRequest masterReq;
+    masterReq.outputPath = masterPath;
+    masterReq.sampleRate = sampleRate;
+    masterReq.bitDepth = bitDepth;
+    masterReq.channels = 2;
+    masterReq.applyDither = (bitDepth == BitDepth::Int16);
+    masterReq.targetLufs = targetLufs;
+    masterReq.ceilingDb = baseSnap->mastering.limiter.ceilingDb;
+    const ExportWavResult masterRes = OfflineRenderer::renderToWav(*baseSnap, masterReq, nullptr, nullptr);
+    if (!masterRes.ok) {
+        errorOut = masterRes.errorMessage;
+        return exportedFilesOut.empty() ? false : true;
+    }
+    exportedFilesOut.push_back(masterPath);
     return true;
 }
 

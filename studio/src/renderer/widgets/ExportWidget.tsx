@@ -64,6 +64,31 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
     }
   };
 
+  const handleBatchExport = async () => {
+    if (!window.vbApi) return;
+    setStatus(null);
+    const p = projSnap.project;
+    const picked = await window.vbApi.exportWavDialog(`${p.name || 'VocalBitch'}_Stems`);
+    if (!picked) return;
+    const slash = Math.max(picked.lastIndexOf('\\'), picked.lastIndexOf('/'));
+    const outDir = `${picked.slice(0, slash)}\\${(p.name || 'VocalBitch').replace(/[^a-zA-Z0-9_-]/g, '_')}_Stems`;
+
+    setBusy(true);
+    try {
+      const res = (await window.vbApi.engineCall('audio.batchExportStems', {
+        outputDir: outDir,
+        sampleRate,
+        bitDepth,
+        targetLufs
+      })) as { outputDir: string; exportedFiles: string[] };
+      setStatus(`Batch exported ${res.exportedFiles.length} WAV files (stems + MASTER.wav) to ${res.outputDir}`);
+    } catch (e) {
+      setStatus(e instanceof Error ? e.message : 'Batch stem export failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
@@ -165,9 +190,14 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
         </label>
       )}
 
-      <button className="vb-btn vb-btn-primary" disabled={busy} onClick={() => void handleExport()}>
-        <Download size={14} /> {busy ? `Rendering ${format.toUpperCase()}...` : `Export ${format.toUpperCase()} Mixdown`}
-      </button>
+      <div style={{ display: 'flex', gap: 6 }}>
+        <button className="vb-btn vb-btn-primary" disabled={busy} onClick={() => void handleExport()} style={{ flex: 1 }}>
+          <Download size={14} /> {busy ? `Rendering ${format.toUpperCase()}...` : `Export ${format.toUpperCase()} Mixdown`}
+        </button>
+        <button className="vb-btn" disabled={busy} onClick={() => void handleBatchExport()} title="Render every active track stem + MASTER.wav">
+          Batch Stems
+        </button>
+      </div>
 
       {status && (
         <div style={{ fontSize: 11.5, color: 'var(--vb-text-secondary)', wordBreak: 'break-word' }}>

@@ -5,6 +5,7 @@ import {
   Bot,
   Brush,
   FileText,
+  Film,
   FolderArchive,
   FolderOpen,
   HelpCircle,
@@ -17,6 +18,7 @@ import {
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
+  Radio,
   Redo2,
   RefreshCw,
   RotateCcw,
@@ -33,6 +35,7 @@ import {
   Unlock,
   UserCheck,
   Users,
+  Volume2,
   Wand2
 } from 'lucide-react';
 import { projectStore } from '../stores/projectStore';
@@ -175,6 +178,10 @@ export const AppShell: React.FC = () => {
     { label: 'Voices', icon: <UserCheck size={15} />, action: () => workspaceStore.openOrFocusWidget('voice_profiles') },
     { label: 'LoRA', icon: <ShieldCheck size={15} />, action: () => workspaceStore.openOrFocusWidget('lora_studio') },
     { label: 'Practice', icon: <Music2 size={15} />, action: () => workspaceStore.openOrFocusWidget('vocal_practice') },
+    { label: 'MIDI', icon: <Music size={15} />, action: () => workspaceStore.openOrFocusWidget('midi_studio') },
+    { label: 'SFX/TTS', icon: <Volume2 size={15} />, action: () => workspaceStore.openOrFocusWidget('sound_speech_studio') },
+    { label: 'Visuals', icon: <Film size={15} />, action: () => workspaceStore.openOrFocusWidget('lyric_visuals') },
+    { label: 'Live', icon: <Radio size={15} />, action: () => workspaceStore.openOrFocusWidget('live_performance') },
     { label: 'Templates', icon: <FolderArchive size={15} />, action: () => workspaceStore.openOrFocusWidget('project_templates') },
     { label: 'Themes', icon: <Palette size={15} />, action: () => workspaceStore.openOrFocusWidget('workspace_settings') },
     { label: 'Theme Maker', icon: <Brush size={15} />, action: () => workspaceStore.openOrFocusWidget('theme_creator') },

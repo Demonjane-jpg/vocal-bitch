@@ -526,6 +526,77 @@ std::string LocalRpcServer::handleMasteringAndAnalysisRpc(
     return errResp("unknown_method", "Unknown RPC method: " + method);
 }
 
+std::string LocalRpcServer::handleMidiAndBatchRpc(
+    const std::string& method,
+    const std::string& paramsJson,
+    const std::string& idJson
+) {
+    const json id = json::parse(idJson);
+    const json params = json::parse(paramsJson);
+    auto okResp = [&](const json& res) {
+        return json({{"id", id}, {"ok", true}, {"result", res}}).dump();
+    };
+    auto errResp = [&](const std::string& code, const std::string& msg) {
+        return json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}).dump();
+    };
+
+    if (method == "midi.extractFromSource") {
+        const std::string sourceId = params.value("sourceId", "");
+        const std::string outputMidiPath = params.value("outputMidiPath", "");
+        const double tempoBpm = params.value("tempoBpm", 120.0);
+        std::vector<MidiNoteEvent> notes;
+        std::string err;
+        if (!engine_.extractMidiFromSource(sourceId, outputMidiPath, tempoBpm, notes, err)) {
+            return errResp("midi_extract_error", err);
+        }
+        json arr = json::array();
+        for (const auto& n : notes) {
+            arr.push_back({
+                {"noteNumber", n.noteNumber},
+                {"velocity", n.velocity},
+                {"startSec", n.startSec},
+                {"durationSec", n.durationSec}
+            });
+        }
+        return okResp({{"outputMidiPath", outputMidiPath}, {"notes", arr}});
+    }
+    if (method == "midi.renderToWav") {
+        const std::string instrument = params.value("instrument", "piano");
+        const uint32_t sr = params.value("sampleRate", 48000u);
+        const std::string outputPath = params.value("outputPath", "");
+        std::vector<MidiNoteEvent> notes;
+        if (params.contains("notes") && params["notes"].is_array()) {
+            for (const auto& nj : params["notes"]) {
+                MidiNoteEvent ev;
+                ev.noteNumber = nj.value("noteNumber", 60);
+                ev.velocity = nj.value("velocity", 100);
+                ev.startSec = nj.value("startSec", 0.0);
+                ev.durationSec = nj.value("durationSec", 0.5);
+                notes.push_back(ev);
+            }
+        }
+        size_t framesOut = 0;
+        std::string err;
+        if (!engine_.renderMidiToWav(notes, instrument, sr, outputPath, framesOut, err)) {
+            return errResp("midi_render_error", err);
+        }
+        return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
+    }
+    if (method == "audio.batchExportStems") {
+        const std::string outputDir = params.value("outputDir", "");
+        const uint32_t sr = params.value("sampleRate", 48000u);
+        const BitDepth bd = parseBitDepth(params.value("bitDepth", 24));
+        const float targetLufs = params.value("targetLufs", 0.0f);
+        std::vector<std::string> files;
+        std::string err;
+        if (!engine_.batchExportStems(outputDir, sr, bd, targetLufs, files, err)) {
+            return errResp("batch_export_error", err);
+        }
+        return okResp({{"outputDir", outputDir}, {"exportedFiles", files}});
+    }
+    return errResp("unknown_method", "Unknown MIDI/batch RPC method: " + method);
+}
+
 std::string LocalRpcServer::handleRequestLine(const std::string& line) {
     json req;
     try {
@@ -913,6 +984,9 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
         }
         if (method.rfind("vocal.", 0) == 0) {
             return handleVocalRpc(method, params.dump(), id.dump());
+        }
+        if (method.rfind("midi.", 0) == 0 || method == "audio.batchExportStems") {
+            return handleMidiAndBatchRpc(method, params.dump(), id.dump());
         }
         return errResp("unknown_method", "Unknown RPC method: " + method);
     } catch (const std::exception& e) {

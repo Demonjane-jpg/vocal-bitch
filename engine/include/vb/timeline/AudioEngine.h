@@ -5,6 +5,7 @@
 #include "vb/dsp/SongAnalyzer.h"
 #include "vb/dsp/SpectralNoiseReducer.h"
 #include "vb/hal/AudioDeviceManager.h"
+#include "vb/midi/MidiEngine.h"
 #include "vb/pitch/PitchDetector.h"
 #include "vb/pitch/PracticeTuner.h"
 #include "vb/pitch/VocalHarmonyEngine.h"
@@ -129,6 +130,31 @@ public:
         const WarmupConfig& cfg,
         const std::string& outputPath,
         size_t& framesOut,
+        std::string& errorOut
+    );
+
+    // Stage 6 MIDI / Audio-to-MIDI & Batch Stem Export
+    bool extractMidiFromSource(
+        const std::string& sourceId,
+        const std::string& outputMidiPath,
+        double tempoBpm,
+        std::vector<MidiNoteEvent>& notesOut,
+        std::string& errorOut
+    );
+    bool renderMidiToWav(
+        const std::vector<MidiNoteEvent>& notes,
+        const std::string& instrument,
+        uint32_t sampleRate,
+        const std::string& outputPath,
+        size_t& framesOut,
+        std::string& errorOut
+    );
+    bool batchExportStems(
+        const std::string& outputDir,
+        uint32_t sampleRate,
+        BitDepth bitDepth,
+        float targetLufs,
+        std::vector<std::string>& exportedFilesOut,
         std::string& errorOut
     );
 

@@ -21,7 +21,7 @@
 | Native & Extracted Multitrack Stems | Suno Studio 2.0 | Implemented with documented limitations | Stage 4 (`stem_separator.py` local offline `dsp_fast` 4-stem WAV separator & `StemSeparatorWidget` track loader verified; neural `bs_roformer` awaits weight download + `audio-separator`) |
 | Custom Artist Model LoRA Fine-Tuning | Custom Models | Partially implemented | Stage 5 (`LoraManager` w/ mandatory rights attestation HTTP 403, SHA-256 WAV dataset auditor, `LoraStudioWidget`, honest base-model weight & trainer package gates verified) |
 | Conversational AI Producer (Validated DAW + Gen Actions) | Studio Assistant | Implemented with documented limitations | Stage 5 (`ProducerAgent` + `AiProducerWidget` executing undoable preset/tempo/key/track/widget/diagnostics actions verified; rule/NLP planner works offline, optional local LLM hookable later) |
-| AI Sound, Loop & Sample Generation | Sounds | Planned | Stage 6 (Milestone F) |
-| AI Speech & Spoken Performance | Speech | Planned | Stage 6 (Milestone F) |
-| Generative MIDI & Audio-to-MIDI | Studio 2.0 MIDI | Planned | Stage 6 (Milestone F) |
-| Multimodal & Optional Lyric/Music Video Visuals | Suno Visuals | Planned | Stage 6 (Milestone F) |
+| AI Sound, Loop & Sample Generation | Sounds | Implemented with documented limitations | Stage 6 (`sound_and_speech.py` real `procedural_dsp` drum loops/sub-drops/risers/drones/vinyl + `SoundSpeechWidget`; optional `neural` SFX weights gated honestly) |
+| AI Speech & Spoken Performance | Speech | Implemented with documented limitations | Stage 6 (`synthesize_speech` offline Windows `System.Speech` WAV synthesis + `SoundSpeechWidget`; optional `neural` TTS weights gated honestly) |
+| Generative MIDI & Audio-to-MIDI | Studio 2.0 MIDI | Fully implemented and validated | Stage 6 (`MidiEngine` C++ Audio-to-MIDI YIN transcription, SMF Format 0 `.mid` export, polyphonic piano/pad/bass/pluck synth + `MidiStudioWidget` verified via Catch2 `24/24` & E2E) |
+| Multimodal & Optional Lyric/Music Video Visuals | Suno Visuals | Implemented with documented limitations | Stage 6 (`build_lyric_visual_timeline` 10 Hz RMS/brightness/lyric frames + `LyricVisualsWidget` HTML5 canvas visualizer + PNG cover export) |
