@@ -143,21 +143,42 @@ export class AiWorkerSupervisor {
   }
 
   private httpGetJson(urlPath: string): Promise<Record<string, unknown>> {
+    return this.request('GET', urlPath) as Promise<Record<string, unknown>>;
+  }
+
+  public async request(method: 'GET' | 'POST' | 'DELETE', urlPath: string, body?: unknown): Promise<unknown> {
+    if (this.port <= 0) {
+      const started = await this.startIfAvailable();
+      if (!started || this.port <= 0) {
+        throw new Error('Local AI worker is offline or unavailable.');
+      }
+    }
+
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
     return new Promise((resolve, reject) => {
-      const req = http.get(
+      const req = http.request(
         {
           hostname: '127.0.0.1',
           port: this.port,
           path: urlPath,
-          headers: { Authorization: `Bearer ${this.token}` },
-          timeout: 1500
+          method,
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {})
+          },
+          timeout: 15000
         },
         (res) => {
-          let body = '';
-          res.on('data', (c) => (body += c));
+          let respBody = '';
+          res.on('data', (c) => (respBody += c));
           res.on('end', () => {
             try {
-              resolve(JSON.parse(body));
+              const parsed = JSON.parse(respBody || '{}');
+              if (res.statusCode && res.statusCode >= 400) {
+                reject(new Error(parsed.detail || `AI worker HTTP ${res.statusCode}`));
+              } else {
+                resolve(parsed);
+              }
             } catch (e) {
               reject(e);
             }
@@ -167,8 +188,10 @@ export class AiWorkerSupervisor {
       req.on('error', reject);
       req.on('timeout', () => {
         req.destroy();
-        reject(new Error('timeout'));
+        reject(new Error('AI worker request timeout'));
       });
+      if (payload) req.write(payload);
+      req.end();
     });
   }
 

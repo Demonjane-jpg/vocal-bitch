@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vb/core/Types.h"
+#include "vb/dsp/TrackEffectsChain.h"
 #include "vb/io/AudioBuffer.h"
 
 #include <cstdint>
@@ -34,6 +35,7 @@ struct TrackState {
     bool armed = false;
     bool monitorInput = false;
     float inputGainDb = 0.0f;
+    TrackEffectsParams effects;
     std::vector<AudioClip> clips;
 };
 

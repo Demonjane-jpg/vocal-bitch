@@ -156,6 +156,59 @@ bool AudioEngine::getPeaks(
     return true;
 }
 
+bool AudioEngine::analyzeClipMetrics(
+    const std::string& sourceId,
+    int64_t startSample,
+    int64_t endSample,
+    ClipAnalysisMetrics& metricsOut
+) {
+    std::shared_ptr<const AudioBuffer> buf;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        const auto it = sources_.find(sourceId);
+        if (it == sources_.end() || !it->second.buffer) return false;
+        buf = it->second.buffer;
+    }
+    metricsOut = SpectralNoiseReducer::analyzeMetrics(*buf, startSample, endSample);
+    return true;
+}
+
+DenoiseResult AudioEngine::denoiseWavFile(
+    const std::string& inputPath,
+    const std::string& outputPath,
+    int64_t noiseStartSample,
+    int64_t noiseEndSample,
+    float strength,
+    float floorDb,
+    std::string& errorOut
+) {
+    DenoiseResult empty;
+    const WavLoadResult loaded = readWavFile(inputPath, 0);
+    if (!loaded.ok) {
+        errorOut = loaded.errorMessage;
+        return empty;
+    }
+    int64_t nStart = noiseStartSample;
+    int64_t nEnd = noiseEndSample;
+    if (nEnd <= nStart) {
+        // Auto-select quietest first 0.5s or full buffer noise estimate
+        nStart = 0;
+        nEnd = std::min<int64_t>(static_cast<int64_t>(loaded.buffer.frameCount), loaded.buffer.sampleRate / 2);
+    }
+    const NoiseProfile prof = SpectralNoiseReducer::captureNoiseProfile(loaded.buffer, nStart, nEnd, 1024);
+    DenoiseResult res = SpectralNoiseReducer::reduceNoise(loaded.buffer, prof, strength, floorDb, true);
+    if (!res.ok) {
+        errorOut = "Spectral noise reduction failed.";
+        return res;
+    }
+    const WavWriteResult wr = writeWavFile(outputPath, res.cleanedBuffer, BitDepth::Int24, false);
+    if (!wr.ok) {
+        res.ok = false;
+        errorOut = wr.errorMessage;
+    }
+    return res;
+}
+
 void AudioEngine::updateProjectGraph(
     uint32_t sampleRate,
     double tempoBpm,

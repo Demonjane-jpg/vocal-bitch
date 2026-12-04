@@ -27,6 +27,7 @@ function toEngineGraphPayload(p: ProjectData) {
       armed: t.armed,
       monitorInput: t.monitorInput,
       inputGainDb: t.inputGainDb,
+      effects: t.effects,
       clips: t.clips.map((c) => ({
         id: c.id,
         sourceId: c.sourceId,

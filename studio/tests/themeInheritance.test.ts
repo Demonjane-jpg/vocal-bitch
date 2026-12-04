@@ -8,8 +8,8 @@ import {
 } from '../src/renderer/theme/themes';
 
 describe('Theme Engine & Token Inheritance', () => {
-  it('provides all 5 built-in Stage 1 themes with required palettes', () => {
-    expect(BUILTIN_THEMES.length).toBe(5);
+  it('provides all 11 built-in themes with required palettes', () => {
+    expect(BUILTIN_THEMES.length).toBe(11);
     expect(getThemeById('iridescent_glass').textPrimary).toBe('#30234E');
     expect(OCEANIC_GOTHIC_THEME.appBgGradient).toContain('#0D110F');
     expect(OCEANIC_GOTHIC_THEME.appBgGradient).toContain('#204A7A');

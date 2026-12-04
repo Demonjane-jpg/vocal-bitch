@@ -442,3 +442,17 @@ export function setWidgetComplexity(
 ): WorkspaceLayoutState {
   return updateWidgetAnywhere(state, widgetId, (w) => ({ ...w, complexity }));
 }
+
+export function mergeMissingWidgetsFromRoot(
+  currentRoot: DockNode | null,
+  templateRoot: DockNode | null
+): DockNode | null {
+  if (!templateRoot) return currentRoot;
+  const existingTypes = new Set(collectWidgets(currentRoot).map((w) => w.widgetType));
+  const incoming = collectWidgets(templateRoot).filter((w) => !existingTypes.has(w.widgetType));
+  let next = currentRoot;
+  for (const w of incoming) {
+    next = dockWidgetInTree(next, { ...w, id: nextLayoutId(w.widgetType) }, null, 'edge-right');
+  }
+  return next;
+}

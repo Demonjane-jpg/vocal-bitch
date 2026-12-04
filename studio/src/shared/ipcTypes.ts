@@ -72,6 +72,7 @@ export interface EngineTelemetryPayload {
     peakR: number;
     rmsL: number;
     rmsR: number;
+    gainReductionDb?: number;
   }[];
   liveWave: [number, number][];
 }
@@ -146,6 +147,8 @@ export interface VbDesktopApi {
   exportWorkspaceDialog: (preset: WorkspacePresetFile) => Promise<boolean>;
   importWorkspaceDialog: () => Promise<WorkspacePresetFile | null>;
 
-  // AI Worker Telemetry
+  // AI Worker Telemetry & API
   getAiHardwareTelemetry: () => Promise<AiHardwareTelemetry>;
+  aiRequest: (method: 'GET' | 'POST' | 'DELETE', apiPath: string, body?: unknown) => Promise<unknown>;
+  saveTextDialog: (defaultName: string, content: string, filters?: { name: string; extensions: string[] }[]) => Promise<string | null>;
 }

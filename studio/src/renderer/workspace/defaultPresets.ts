@@ -4,7 +4,10 @@ import { createWidgetLeaf, nextLayoutId } from './layoutModel';
 export function buildAllInOneLayout(): WorkspaceLayoutState {
   const record = createWidgetLeaf('record', { id: 'w_record', complexity: 'standard' });
   const transport = createWidgetLeaf('transport', { id: 'w_transport', complexity: 'standard' });
+  const lyrics = createWidgetLeaf('lyrics', { id: 'w_lyrics', complexity: 'standard' });
   const timeline = createWidgetLeaf('timeline', { id: 'w_timeline', complexity: 'standard' });
+  const effects = createWidgetLeaf('effects_rack', { id: 'w_effects', complexity: 'standard' });
+  const takeComp = createWidgetLeaf('take_comp', { id: 'w_comp', complexity: 'standard' });
   const audioDevice = createWidgetLeaf('audio_device', { id: 'w_device', complexity: 'simple' });
   const systemMonitor = createWidgetLeaf('system_monitor', { id: 'w_sysmon', complexity: 'simple' });
   const exportW = createWidgetLeaf('export', { id: 'w_export', complexity: 'standard' });
@@ -22,16 +25,16 @@ export function buildAllInOneLayout(): WorkspaceLayoutState {
   const rightTabs: DockNode = {
     kind: 'tabs',
     id: nextLayoutId('tabs'),
-    activeWidgetId: audioDevice.id,
-    tabs: [audioDevice, exportW, systemMonitor]
+    activeWidgetId: effects.id,
+    tabs: [effects, takeComp, audioDevice, exportW, systemMonitor]
   };
 
   const middleRow: DockNode = {
     kind: 'split',
     id: nextLayoutId('split'),
     orientation: 'horizontal',
-    sizes: [0.72, 0.28],
-    children: [timeline, rightTabs]
+    sizes: [0.21, 0.50, 0.29],
+    children: [lyrics, timeline, rightTabs]
   };
 
   const bottomRow: DockNode = {

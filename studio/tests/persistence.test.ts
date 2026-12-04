@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createDefaultProject } from '../src/shared/projectTypes';
+import { createDefaultProject, normalizeProjectData } from '../src/shared/projectTypes';
 import { buildAllInOneLayout } from '../src/renderer/workspace/defaultPresets';
 
 const tempDirs: string[] = [];
@@ -39,10 +39,16 @@ describe('Project & Workspace Persistence Schemas', () => {
     fs.writeFileSync(manifestPath, JSON.stringify(proj, null, 2), 'utf8');
 
     const loaded = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    expect(loaded.schemaVersion).toBe(1);
+    expect(loaded.schemaVersion).toBe(2);
     expect(loaded.name).toBe('Midnight Echoes');
     expect(loaded.tempoBpm).toBe(136);
     expect(loaded.tracks[0].clips[0].fadeCurve).toBe('equal_power');
+
+    // Verify v1 -> v2 backward-compatible project migration
+    const migrated = normalizeProjectData({ name: 'Legacy Song', schemaVersion: 1 });
+    expect(migrated.schemaVersion).toBe(2);
+    expect(migrated.lyrics.sections.length).toBeGreaterThan(0);
+    expect(migrated.tracks[0].effects.eq.hpf.freqHz).toBeGreaterThan(0);
   });
 
   it('round-trips WorkspaceLayoutState preserving nested splits, tabs, and proportions', () => {

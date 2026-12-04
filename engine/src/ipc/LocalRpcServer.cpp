@@ -59,7 +59,8 @@ json telemetryToJson(const EngineTelemetry& t) {
             {"peakL", m.peakL},
             {"peakR", m.peakR},
             {"rmsL", m.rmsL},
-            {"rmsR", m.rmsR}
+            {"rmsR", m.rmsR},
+            {"gainReductionDb", m.gainReductionDb}
         });
     }
 
@@ -428,6 +429,84 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
                     t.armed = tj.value("armed", false);
                     t.monitorInput = tj.value("monitorInput", false);
                     t.inputGainDb = tj.value("inputGainDb", 0.0f);
+                    if (tj.contains("effects") && tj["effects"].is_object()) {
+                        const auto& ej = tj["effects"];
+                        t.effects.bypassAll = ej.value("bypassAll", false);
+                        if (ej.contains("gate") && ej["gate"].is_object()) {
+                            const auto& g = ej["gate"];
+                            t.effects.gate.enabled = g.value("enabled", false);
+                            t.effects.gate.thresholdDb = g.value("thresholdDb", -48.0f);
+                            t.effects.gate.attackMs = g.value("attackMs", 2.0f);
+                            t.effects.gate.holdMs = g.value("holdMs", 60.0f);
+                            t.effects.gate.releaseMs = g.value("releaseMs", 140.0f);
+                            t.effects.gate.rangeDb = g.value("rangeDb", -36.0f);
+                        }
+                        if (ej.contains("eq") && ej["eq"].is_object()) {
+                            const auto& q = ej["eq"];
+                            t.effects.eq.enabled = q.value("enabled", false);
+                            auto parseBand = [&](const char* key, EqBandParams& b) {
+                                if (q.contains(key) && q[key].is_object()) {
+                                    b.enabled = q[key].value("enabled", true);
+                                    b.freqHz = q[key].value("freqHz", b.freqHz);
+                                    b.gainDb = q[key].value("gainDb", 0.0);
+                                    b.q = q[key].value("q", b.q);
+                                }
+                            };
+                            parseBand("hpf", t.effects.eq.hpf);
+                            parseBand("lowShelf", t.effects.eq.lowShelf);
+                            parseBand("mid1", t.effects.eq.mid1);
+                            parseBand("mid2", t.effects.eq.mid2);
+                            parseBand("highShelf", t.effects.eq.highShelf);
+                        }
+                        if (ej.contains("deEsser") && ej["deEsser"].is_object()) {
+                            const auto& d = ej["deEsser"];
+                            t.effects.deEsser.enabled = d.value("enabled", false);
+                            t.effects.deEsser.freqHz = d.value("freqHz", 6500.0f);
+                            t.effects.deEsser.q = d.value("q", 2.2f);
+                            t.effects.deEsser.thresholdDb = d.value("thresholdDb", -22.0f);
+                            t.effects.deEsser.maxReductionDb = d.value("maxReductionDb", 8.0f);
+                        }
+                        if (ej.contains("compressor") && ej["compressor"].is_object()) {
+                            const auto& c = ej["compressor"];
+                            t.effects.compressor.enabled = c.value("enabled", false);
+                            t.effects.compressor.thresholdDb = c.value("thresholdDb", -18.0f);
+                            t.effects.compressor.ratio = c.value("ratio", 3.2f);
+                            t.effects.compressor.attackMs = c.value("attackMs", 8.0f);
+                            t.effects.compressor.releaseMs = c.value("releaseMs", 95.0f);
+                            t.effects.compressor.kneeDb = c.value("kneeDb", 4.0f);
+                            t.effects.compressor.makeupGainDb = c.value("makeupGainDb", 2.5f);
+                            t.effects.compressor.wetDryMix = c.value("wetDryMix", 1.0f);
+                        }
+                        if (ej.contains("saturation") && ej["saturation"].is_object()) {
+                            const auto& s = ej["saturation"];
+                            t.effects.saturation.enabled = s.value("enabled", false);
+                            t.effects.saturation.driveDb = s.value("driveDb", 3.0f);
+                            t.effects.saturation.warmth = s.value("warmth", 0.3f);
+                            t.effects.saturation.toneHz = s.value("toneHz", 14000.0f);
+                            t.effects.saturation.wetDryMix = s.value("wetDryMix", 0.45f);
+                        }
+                        if (ej.contains("delay") && ej["delay"].is_object()) {
+                            const auto& dl = ej["delay"];
+                            t.effects.delay.enabled = dl.value("enabled", false);
+                            t.effects.delay.delayMsL = dl.value("delayMsL", 240.0f);
+                            t.effects.delay.delayMsR = dl.value("delayMsR", 360.0f);
+                            t.effects.delay.pingPong = dl.value("pingPong", true);
+                            t.effects.delay.feedback = dl.value("feedback", 0.25f);
+                            t.effects.delay.lowCutHz = dl.value("lowCutHz", 250.0f);
+                            t.effects.delay.highCutHz = dl.value("highCutHz", 5500.0f);
+                            t.effects.delay.wetDryMix = dl.value("wetDryMix", 0.16f);
+                        }
+                        if (ej.contains("reverb") && ej["reverb"].is_object()) {
+                            const auto& r = ej["reverb"];
+                            t.effects.reverb.enabled = r.value("enabled", false);
+                            t.effects.reverb.roomSize = r.value("roomSize", 0.55f);
+                            t.effects.reverb.damping = r.value("damping", 0.45f);
+                            t.effects.reverb.preDelayMs = r.value("preDelayMs", 22.0f);
+                            t.effects.reverb.lowCutHz = r.value("lowCutHz", 180.0f);
+                            t.effects.reverb.width = r.value("width", 0.85f);
+                            t.effects.reverb.wetDryMix = r.value("wetDryMix", 0.20f);
+                        }
+                    }
                     if (tj.contains("clips") && tj["clips"].is_array()) {
                         for (const auto& cj : tj["clips"]) {
                             AudioClip c;
@@ -469,6 +548,40 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
                 {"outputPath", res.outputPath},
                 {"framesExported", res.framesExported},
                 {"durationSeconds", res.durationSeconds}
+            });
+        }
+        if (method == "audio.analyzeClipMetrics") {
+            const std::string sourceId = params.value("sourceId", "");
+            const int64_t startSample = params.value("startSample", int64_t{0});
+            const int64_t endSample = params.value("endSample", int64_t{-1});
+            ClipAnalysisMetrics m;
+            if (!engine_.analyzeClipMetrics(sourceId, startSample, endSample, m)) {
+                return errResp("source_not_found", "Source not loaded: " + sourceId);
+            }
+            return okResp({
+                {"peakDb", m.peakDb},
+                {"rmsDb", m.rmsDb},
+                {"clippingSamples", m.clippingSamples},
+                {"noiseFloorDb", m.estimatedNoiseFloorDb},
+                {"silenceRatio", m.silenceRatio}
+            });
+        }
+        if (method == "audio.denoiseWav") {
+            const std::string inputPath = params.value("inputPath", "");
+            const std::string outputPath = params.value("outputPath", "");
+            const int64_t noiseStart = params.value("noiseStartSample", int64_t{0});
+            const int64_t noiseEnd = params.value("noiseEndSample", int64_t{0});
+            const float strength = params.value("strength", 0.7f);
+            const float floorDb = params.value("floorDb", -28.0f);
+            std::string err;
+            const auto res = engine_.denoiseWavFile(inputPath, outputPath, noiseStart, noiseEnd, strength, floorDb, err);
+            if (!res.ok) return errResp("denoise_error", err);
+            return okResp({
+                {"outputPath", outputPath},
+                {"frameCount", res.cleanedBuffer.frameCount},
+                {"inputNoiseFloorDb", res.estimatedInputNoiseFloorDb},
+                {"outputNoiseFloorDb", res.estimatedOutputNoiseFloorDb},
+                {"snrImprovementDb", res.estimatedSnrImprovementDb}
             });
         }
         return errResp("unknown_method", "Unknown RPC method: " + method);

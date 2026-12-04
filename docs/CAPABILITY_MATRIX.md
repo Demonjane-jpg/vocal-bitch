@@ -8,9 +8,9 @@
 | Local Hardware & VRAM Telemetry (NVML / CPU) | Cloud-only | Fully implemented and validated | Stage 1 (`vb-ai-worker` real NVML `NVIDIA GeForce RTX 4090` + psutil verified via `pytest` & `verify-stage1-e2e.ps1`) |
 | Model Discovery, License Gate & Storage Manager | N/A (closed cloud) | Partially implemented | Stage 1 catalog + SHA-256 + license metadata verified (`pytest` + `verify-stage1-e2e.ps1`); weight downloader in Stage 2 |
 | Model Research & Local Benchmark Validation (Milestone A) | Proprietary cloud | Partially implemented | Stage 1 (`docs/AI_MODEL_COMPARISON.md`, `benchmarks/run_milestone_a.py` CUDA + live HF Hub check passed; weight downloads deferred to Stage 2) |
-| Simple & Advanced Text-to-Song Generation | Suno v6 | Planned | Stage 2 (Milestone B — ACE-Step 1.5 XL / HeartMuLa / DiffRhythm 2) |
-| Full-Length & Extended Song Composition (4–8+ min) | Suno v6 | Planned | Stage 2–4 (Milestone B/D) |
-| AI Lyric Generation & Melody-Aware Writing | Suno v6 | Planned | Stage 2 (Milestone B) |
+| Simple & Advanced Text-to-Song Generation | Suno v6 | Partially implemented | Stage 2 (`AiGenerateWidget`, `ModelManagerWidget`, `downloader.py`, `music_router.py` with license gate & honest uninstalled check; requires downloading local weights) |
+| Full-Length & Extended Song Composition (4–8+ min) | Suno v6 | Planned | Stage 4 (Milestone D) |
+| AI Lyric Generation & Melody-Aware Writing | Suno v6 | Partially implemented | Stage 2 (`LyricsWidget` + `lyric_tools.py` syllable/tag/repetition/rhyme tools verified; local LLM prose generator Stage 3–5) |
 | Personalized Singing Voice from Short Samples (10–30s) | Custom Voices | Planned | Stage 3 (Milestone C — Seed-VC / SoulX-Singer-SVC + RVC/LoRA) |
 | Personalized Extreme / Harsh / Metal Vocals | Partial | Planned | Stage 3 (Milestone C) |
 | Synthetic Vocalist Library & Persistent Personas | Custom Voices | Planned | Stage 3–5 (Milestone C/E) |

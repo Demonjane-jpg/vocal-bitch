@@ -57,7 +57,10 @@ const api: VbDesktopApi = {
   exportWorkspaceDialog: (preset) => ipcRenderer.invoke('vb:workspace:exportDialog', preset),
   importWorkspaceDialog: () => ipcRenderer.invoke('vb:workspace:importDialog'),
 
-  getAiHardwareTelemetry: () => ipcRenderer.invoke('vb:ai:hardware')
+  getAiHardwareTelemetry: () => ipcRenderer.invoke('vb:ai:hardware'),
+  aiRequest: (method, apiPath, body) => ipcRenderer.invoke('vb:ai:request', method, apiPath, body),
+  saveTextDialog: (defaultName, content, filters) =>
+    ipcRenderer.invoke('vb:file:saveTextDialog', defaultName, content, filters)
 };
 
 contextBridge.exposeInMainWorld('vbApi', api);

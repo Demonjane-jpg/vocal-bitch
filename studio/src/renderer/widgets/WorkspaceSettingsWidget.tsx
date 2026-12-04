@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { RotateCcw, Save, Upload } from 'lucide-react';
-import type { GraphicsPerfProfile, WorkspacePresetFile } from '../../shared/workspaceTypes';
+import type { GraphicsPerfProfile, PartialRestoreMode, WorkspacePresetFile } from '../../shared/workspaceTypes';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { workspaceStore } from '../stores/workspaceStore';
 import { BUILTIN_WORKSPACE_PRESETS } from '../workspace/defaultPresets';
@@ -10,6 +10,7 @@ export const WorkspaceSettingsWidget: React.FC<WidgetProps> = () => {
   const [snap, setSnap] = useState(() => workspaceStore.getSnapshot());
   const [savedPresets, setSavedPresets] = useState<WorkspacePresetFile[]>([]);
   const [newName, setNewName] = useState('');
+  const [restoreMode, setRestoreMode] = useState<PartialRestoreMode>('replace_all');
 
   useEffect(() => workspaceStore.subscribe(setSnap), []);
 
@@ -55,7 +56,7 @@ export const WorkspaceSettingsWidget: React.FC<WidgetProps> = () => {
   const handleImport = async () => {
     if (!window.vbApi) return;
     const imported = await window.vbApi.importWorkspaceDialog();
-    if (imported) workspaceStore.loadPresetFile(imported);
+    if (imported) workspaceStore.loadPresetFile(imported, restoreMode);
   };
 
   return (
@@ -106,13 +107,57 @@ export const WorkspaceSettingsWidget: React.FC<WidgetProps> = () => {
             <button
               key={p.id}
               className="vb-btn"
-              onClick={() => workspaceStore.loadPresetFile(p)}
+              onClick={() => workspaceStore.loadPresetFile(p, restoreMode)}
             >
               {p.name}
             </button>
           ))}
         </div>
       </div>
+
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <span style={{ fontWeight: 700 }}>Background:</span>
+        <select
+          className="vb-select"
+          value={snap.background.mode}
+          onChange={(e) =>
+            workspaceStore.setBackground({ mode: e.target.value as 'theme' | 'solid' | 'gradient' })
+          }
+        >
+          <option value="theme">Use Theme Default</option>
+          <option value="solid">Custom Solid Color</option>
+          <option value="gradient">Custom Gradient</option>
+        </select>
+        {snap.background.mode === 'solid' && (
+          <input
+            type="color"
+            value={snap.background.customColor}
+            onChange={(e) => workspaceStore.setBackground({ customColor: e.target.value })}
+          />
+        )}
+        {snap.background.mode === 'gradient' && (
+          <input
+            className="vb-input"
+            value={snap.background.customGradient}
+            onChange={(e) => workspaceStore.setBackground({ customGradient: e.target.value })}
+            style={{ flex: 1 }}
+          />
+        )}
+      </div>
+
+      <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ fontWeight: 700 }}>Preset Restore Mode:</span>
+        <select
+          className="vb-select"
+          value={restoreMode}
+          onChange={(e) => setRestoreMode(e.target.value as PartialRestoreMode)}
+        >
+          <option value="replace_all">Full Replace (Layout + Theme)</option>
+          <option value="layout_only">Layout Only (Keep Theme)</option>
+          <option value="theme_only">Theme Only (Keep Layout)</option>
+          <option value="add_missing_widgets">Merge Missing Widgets</option>
+        </select>
+      </label>
 
       <div style={{ display: 'flex', gap: 6 }}>
         <input

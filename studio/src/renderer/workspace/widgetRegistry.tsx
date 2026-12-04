@@ -4,12 +4,17 @@ import {
   AudioWaveform,
   Cpu,
   Download,
+  FileText,
+  HardDrive,
   Headphones,
+  Layers,
   LayoutGrid,
   Mic,
   Palette,
   Play,
-  Sliders
+  Sliders,
+  Sparkles,
+  Wand2
 } from 'lucide-react';
 import type { WidgetComplexity, WidgetTypeId } from '../../shared/workspaceTypes';
 import { RecordWidget } from '../widgets/RecordWidget';
@@ -17,6 +22,11 @@ import { TransportWidget } from '../widgets/TransportWidget';
 import { TimelineWidget } from '../widgets/TimelineWidget';
 import { MixerWidget } from '../widgets/MixerWidget';
 import { MasterWidget } from '../widgets/MasterWidget';
+import { EffectsRackWidget } from '../widgets/EffectsRackWidget';
+import { TakeCompWidget } from '../widgets/TakeCompWidget';
+import { LyricsWidget } from '../widgets/LyricsWidget';
+import { AiGenerateWidget } from '../widgets/AiGenerateWidget';
+import { ModelManagerWidget } from '../widgets/ModelManagerWidget';
 import { AudioDeviceWidget } from '../widgets/AudioDeviceWidget';
 import { ExportWidget } from '../widgets/ExportWidget';
 import { WidgetLibraryWidget } from '../widgets/WidgetLibraryWidget';
@@ -90,6 +100,56 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
     allowMultiple: false,
     defaultComplexity: 'standard',
     render: (p) => <MasterWidget {...p} />
+  },
+  effects_rack: {
+    type: 'effects_rack',
+    title: 'Vocal Effects & Presets',
+    category: 'Mixing',
+    description: 'Real-time Gate, 5-Band EQ, De-Esser, Compressor, Saturation, Delay, Reverb & Denoise.',
+    icon: <Sparkles size={14} />,
+    allowMultiple: true,
+    defaultComplexity: 'standard',
+    render: (p) => <EffectsRackWidget {...p} />
+  },
+  take_comp: {
+    type: 'take_comp',
+    title: 'Takes & Comping',
+    category: 'Recording',
+    description: 'Audition takes, analyze quality metrics, and assemble crossfaded vocal comps.',
+    icon: <Layers size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <TakeCompWidget {...p} />
+  },
+  lyrics: {
+    type: 'lyrics',
+    title: 'Lyrics & Teleprompter',
+    category: 'Editing',
+    description: 'Song sections, syllable counter, rhyme finder, LRC sync, and performance display.',
+    icon: <FileText size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <LyricsWidget {...p} />
+  },
+  ai_generate: {
+    type: 'ai_generate',
+    title: 'AI Song Studio',
+    category: 'Technical',
+    description: 'Local text-to-music generation using installed open-weight models.',
+    icon: <Wand2 size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <AiGenerateWidget {...p} />
+  },
+  model_manager: {
+    type: 'model_manager',
+    title: 'AI Model Manager',
+    category: 'Technical',
+    description: 'Inspect licenses, download local checkpoints, and manage model storage.',
+    icon: <HardDrive size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: (p) => <ModelManagerWidget {...p} />
   },
   audio_device: {
     type: 'audio_device',

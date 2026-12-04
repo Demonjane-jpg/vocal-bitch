@@ -8,6 +8,30 @@
 
 namespace vb {
 
+TimelineRenderer::TimelineRenderer() {
+    accumL_.resize(kMaxBlockFrames, 0.0);
+    accumR_.resize(kMaxBlockFrames, 0.0);
+    trackBuf_.resize(kMaxBlockFrames * 2, 0.0f);
+    for (auto& slot : chainSlots_) {
+        slot.chain.prepare(preparedSampleRate_);
+    }
+}
+
+TrackEffectsChain* TimelineRenderer::acquireTrackChain(uint64_t trackId) noexcept {
+    TrackChainSlot* firstFree = nullptr;
+    for (auto& slot : chainSlots_) {
+        if (slot.inUse && slot.trackId == trackId) return &slot.chain;
+        if (!slot.inUse && !firstFree) firstFree = &slot;
+    }
+    if (firstFree) {
+        firstFree->inUse = true;
+        firstFree->trackId = trackId;
+        firstFree->chain.reset();
+        return &firstFree->chain;
+    }
+    return nullptr;
+}
+
 int64_t TimelineRenderer::computeProjectEndSample(const EngineSnapshot& snapshot) noexcept {
     int64_t maxEnd = 0;
     for (const auto& track : snapshot.tracks) {
@@ -30,6 +54,13 @@ void TimelineRenderer::renderBlock(
     bool includeMetronome
 ) noexcept {
     if (frameCount == 0 || !outInterleavedStereo) return;
+
+    if (snapshot.sampleRate > 0 && snapshot.sampleRate != preparedSampleRate_) {
+        preparedSampleRate_ = snapshot.sampleRate;
+        for (auto& slot : chainSlots_) {
+            slot.chain.prepare(preparedSampleRate_);
+        }
+    }
 
     const size_t nFrames = std::min(frameCount, kMaxBlockFrames);
     std::fill_n(accumL_.data(), nFrames, 0.0);
@@ -61,14 +92,10 @@ void TimelineRenderer::renderBlock(
         float trackPeakR = 0.0f;
         double trackSqL = 0.0;
         double trackSqR = 0.0;
+        float gainReductionDb = 0.0f;
 
         if (audible) {
-            const float trackGain = dbToLinear(track.volumeDb);
-            float panL = 1.0f;
-            float panR = 1.0f;
-            equalPowerPan(track.pan, panL, panR);
-            const double gainL = static_cast<double>(trackGain * panL);
-            const double gainR = static_cast<double>(trackGain * panR);
+            std::fill_n(trackBuf_.data(), nFrames * 2, 0.0f);
 
             for (const auto& clip : track.clips) {
                 if (clip.muted || clip.durationSamples <= 0) continue;
@@ -108,19 +135,35 @@ void TimelineRenderer::renderBlock(
                         ? buf.samples[static_cast<size_t>(srcIdx) * buf.channels + 1]
                         : inL;
 
-                    const double sL = static_cast<double>(inL * env) * gainL;
-                    const double sR = static_cast<double>(inR * env) * gainR;
-
-                    accumL_[outIdx] += sL;
-                    accumR_[outIdx] += sR;
-
-                    const float fL = static_cast<float>(sL);
-                    const float fR = static_cast<float>(sR);
-                    trackPeakL = std::max(trackPeakL, std::abs(fL));
-                    trackPeakR = std::max(trackPeakR, std::abs(fR));
-                    trackSqL += sL * sL;
-                    trackSqR += sR * sR;
+                    trackBuf_[outIdx * 2 + 0] += inL * env;
+                    trackBuf_[outIdx * 2 + 1] += inR * env;
                 }
+            }
+
+            if (TrackEffectsChain* chain = acquireTrackChain(track.id)) {
+                chain->setParams(track.effects);
+                chain->processBlock(trackBuf_.data(), nFrames, gainReductionDb);
+            }
+
+            const float trackGain = dbToLinear(track.volumeDb);
+            float panL = 1.0f;
+            float panR = 1.0f;
+            equalPowerPan(track.pan, panL, panR);
+            const double gainL = static_cast<double>(trackGain * panL);
+            const double gainR = static_cast<double>(trackGain * panR);
+
+            for (size_t i = 0; i < nFrames; ++i) {
+                const double sL = static_cast<double>(trackBuf_[i * 2 + 0]) * gainL;
+                const double sR = static_cast<double>(trackBuf_[i * 2 + 1]) * gainR;
+                accumL_[i] += sL;
+                accumR_[i] += sR;
+
+                const float fL = static_cast<float>(sL);
+                const float fR = static_cast<float>(sR);
+                trackPeakL = std::max(trackPeakL, std::abs(fL));
+                trackPeakR = std::max(trackPeakR, std::abs(fR));
+                trackSqL += sL * sL;
+                trackSqR += sR * sR;
             }
         }
 
@@ -130,10 +173,10 @@ void TimelineRenderer::renderBlock(
             statsOut.trackMeters[ti].peakR = trackPeakR;
             statsOut.trackMeters[ti].rmsL = static_cast<float>(std::sqrt(trackSqL / static_cast<double>(nFrames)));
             statsOut.trackMeters[ti].rmsR = static_cast<float>(std::sqrt(trackSqR / static_cast<double>(nFrames)));
+            statsOut.trackMeters[ti].gainReductionDb = gainReductionDb;
         }
     }
 
-    // Optional real-time metronome click synthesis
     if (includeMetronome && snapshot.metronomeEnabled && snapshot.tempoBpm > 1.0 && snapshot.sampleRate > 0) {
         const double samplesPerBeat = (60.0 / snapshot.tempoBpm) * static_cast<double>(snapshot.sampleRate);
         const float clickAmp = dbToLinear(snapshot.metronomeVolumeDb) * 0.5f;
@@ -142,7 +185,7 @@ void TimelineRenderer::renderBlock(
             const int64_t beatIdx = static_cast<int64_t>(std::floor(static_cast<double>(pos) / samplesPerBeat));
             if (beatIdx != metroState.lastBeatIndex && pos >= 0) {
                 metroState.lastBeatIndex = beatIdx;
-                metroState.samplesRemaining = static_cast<int32_t>(snapshot.sampleRate / 40); // 25 ms click
+                metroState.samplesRemaining = static_cast<int32_t>(snapshot.sampleRate / 40);
                 const float freq = (beatIdx % 4 == 0) ? 1200.0f : 800.0f;
                 metroState.phase = 0.0f;
                 metroState.phaseInc = (2.0f * kPi * freq) / static_cast<float>(snapshot.sampleRate);
@@ -160,7 +203,6 @@ void TimelineRenderer::renderBlock(
         }
     }
 
-    // Apply master volume and compute master meters
     const double masterGain = static_cast<double>(dbToLinear(snapshot.masterVolumeDb));
     double masterSqL = 0.0;
     double masterSqR = 0.0;

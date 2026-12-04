@@ -8,15 +8,39 @@ import socket
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel
 import uvicorn
 
+from .backends.lyric_tools import analyze_lyrics
+from .backends.music_router import SongGenerationRequest, submit_song_generation
+from .downloader import remove_installed_model, start_model_download
 from .hardware import probe_hardware
 from .job_queue import JobQueue
 from .model_manager import ModelManager
 
 
+class DownloadBody(BaseModel):
+    acknowledge_non_commercial: bool = False
+
+
+class LyricsAnalyzeBody(BaseModel):
+    lyrics: str
+
+
+class SongGenerateBody(BaseModel):
+    model_id: str
+    prompt: str
+    lyrics: str = ""
+    negative_prompt: str = ""
+    duration_sec: int = 120
+    tempo_bpm: float = 120.0
+    musical_key: str = "C Minor"
+    seed: Optional[int] = None
+    acknowledge_non_commercial: bool = False
+
+
 def create_app(expected_token: str, model_manager: ModelManager | None = None) -> FastAPI:
-    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.1.0")
+    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.2.0")
     mgr = model_manager or ModelManager()
     jobs = JobQueue()
 
@@ -26,7 +50,7 @@ def create_app(expected_token: str, model_manager: ModelManager | None = None) -
 
     @app.get("/health")
     def health(_: None = Depends(require_auth)) -> dict:
-        return {"ok": True, "version": "0.1.0"}
+        return {"ok": True, "version": "0.2.0"}
 
     @app.get("/hardware")
     def hardware(_: None = Depends(require_auth)) -> dict:
@@ -42,9 +66,50 @@ def create_app(expected_token: str, model_manager: ModelManager | None = None) -
                 items = [m for m in items if m["installed"]]
         return {"models_dir": str(mgr.models_dir), "models": items}
 
+    @app.post("/models/{model_id}/download")
+    def download_model(model_id: str, body: DownloadBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            rec = start_model_download(mgr, jobs, model_id, body.acknowledge_non_commercial)
+            return {"job_id": rec.id, "status": rec.status.value}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.delete("/models/{model_id}")
+    def delete_model(model_id: str, _: None = Depends(require_auth)) -> dict:
+        removed = remove_installed_model(mgr, model_id)
+        return {"removed": removed}
+
+    @app.post("/lyrics/analyze")
+    def lyrics_analyze(body: LyricsAnalyzeBody, _: None = Depends(require_auth)) -> dict:
+        return analyze_lyrics(body.lyrics)
+
+    @app.post("/generate/song")
+    def generate_song(body: SongGenerateBody, _: None = Depends(require_auth)) -> dict:
+        req = SongGenerationRequest(
+            model_id=body.model_id,
+            prompt=body.prompt,
+            lyrics=body.lyrics,
+            negative_prompt=body.negative_prompt,
+            duration_sec=body.duration_sec,
+            tempo_bpm=body.tempo_bpm,
+            musical_key=body.musical_key,
+            seed=body.seed,
+            acknowledge_non_commercial=body.acknowledge_non_commercial,
+        )
+        return submit_song_generation(mgr, jobs, req)
+
     @app.get("/jobs")
     def list_jobs(_: None = Depends(require_auth)) -> dict:
         return {"jobs": jobs.list_jobs()}
+
+    @app.get("/jobs/{job_id}")
+    def get_job(job_id: str, _: None = Depends(require_auth)) -> dict:
+        job = jobs.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job
 
     @app.post("/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, _: None = Depends(require_auth)) -> dict:
@@ -61,7 +126,7 @@ def main() -> None:
     sock.close()
 
     app = create_app(token)
-    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.1.0"}), flush=True)
+    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.2.0"}), flush=True)
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vb/core/Telemetry.h"
+#include "vb/dsp/TrackEffectsChain.h"
 #include "vb/timeline/TimelineModel.h"
 
 #include <array>
@@ -31,14 +32,11 @@ struct RenderBlockStats {
 /**
  * Pure block-based DSP renderer shared identically by the real-time audio callback
  * and the offline WAV bounce engine.
- * Allocates zero heap memory inside renderBlock() when scratchBuffers are pre-sized.
+ * Pre-allocates all scratch and per-track DSP chains to avoid RT heap allocations.
  */
 class TimelineRenderer {
 public:
-    TimelineRenderer() {
-        accumL_.resize(kMaxBlockFrames, 0.0);
-        accumR_.resize(kMaxBlockFrames, 0.0);
-    }
+    TimelineRenderer();
 
     static constexpr size_t kMaxBlockFrames = 8192;
 
@@ -55,8 +53,19 @@ public:
     static int64_t computeProjectEndSample(const EngineSnapshot& snapshot) noexcept;
 
 private:
+    struct TrackChainSlot {
+        uint64_t trackId = 0;
+        bool inUse = false;
+        TrackEffectsChain chain;
+    };
+
+    TrackEffectsChain* acquireTrackChain(uint64_t trackId) noexcept;
+
+    uint32_t preparedSampleRate_ = 48000;
     std::vector<double> accumL_;
     std::vector<double> accumR_;
+    std::vector<float> trackBuf_;
+    std::array<TrackChainSlot, kMaxTelemetryTracks> chainSlots_{};
 };
 
 } // namespace vb

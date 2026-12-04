@@ -192,7 +192,7 @@ function registerIpc(): void {
     });
     if (res.canceled || res.filePaths.length === 0) return null;
     const parsed = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf8')) as WorkspacePresetFile;
-    if (!parsed?.layout || !parsed?.schemaVersion) {
+    if (!parsed?.schemaVersion || (!parsed?.layout && !parsed?.themeId)) {
       throw new Error('Invalid .vbworkspace.json file.');
     }
     return parsed;
@@ -201,6 +201,31 @@ function registerIpc(): void {
   ipcMain.handle('vb:ai:hardware', async () => {
     return aiWorker.getHardwareTelemetry();
   });
+
+  ipcMain.handle(
+    'vb:ai:request',
+    async (_e, method: 'GET' | 'POST' | 'DELETE', apiPath: string, body?: unknown) => {
+      return aiWorker.request(method, apiPath, body);
+    }
+  );
+
+  ipcMain.handle(
+    'vb:file:saveTextDialog',
+    async (
+      _e,
+      defaultName: string,
+      content: string,
+      filters?: { name: string; extensions: string[] }[]
+    ) => {
+      const res = await dialog.showSaveDialog({
+        defaultPath: path.join(app.getPath('documents'), defaultName),
+        filters: filters ?? [{ name: 'Text / Lyrics', extensions: ['lrc', 'txt'] }]
+      });
+      if (res.canceled || !res.filePath) return null;
+      fs.writeFileSync(res.filePath, content, 'utf8');
+      return res.filePath;
+    }
+  );
 }
 
 app.whenReady().then(async () => {

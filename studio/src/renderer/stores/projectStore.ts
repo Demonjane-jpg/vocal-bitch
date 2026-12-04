@@ -1,11 +1,17 @@
 import {
   createDefaultProject,
+  createDefaultTrackEffects,
+  normalizeProjectData,
   TRACK_ROLE_COLORS,
   type AudioAsset,
   type AudioClip,
+  type CompSegment,
+  type LyricsData,
   type ProjectData,
   type ProjectTrack,
-  type TrackRole
+  type TrackEffectsParams,
+  type TrackRole,
+  type VocalTake
 } from '../../shared/projectTypes';
 
 const MAX_UNDO_HISTORY = 100;
@@ -72,21 +78,28 @@ export class ProjectStore {
   }
 
   public applyRemoteState(project: ProjectData, projectDir: string | null, isDirty: boolean): void {
-    this.project = project;
+    this.project = normalizeProjectData(project);
     this.projectDir = projectDir;
     this.isDirty = isDirty;
     this.emit(false, false);
   }
 
   public loadProject(project: ProjectData, projectDir: string | null): void {
-    this.project = project;
+    this.project = normalizeProjectData(project);
     this.projectDir = projectDir;
     this.isDirty = false;
     this.undoStack = [];
     this.redoStack = [];
-    this.selectedTrackId = project.tracks[0]?.id ?? null;
+    this.selectedTrackId = this.project.tracks[0]?.id ?? null;
     this.selectedClipId = null;
     this.emit(true, true);
+  }
+
+  public pushUndoCheckpoint(): void {
+    this.undoStack.push(this.project);
+    if (this.undoStack.length > MAX_UNDO_HISTORY) this.undoStack.shift();
+    this.redoStack = [];
+    this.emit(false, false);
   }
 
   public markSaved(projectDir: string, savedAt: string): void {
@@ -156,6 +169,9 @@ export class ProjectStore {
         armed: role === 'lead_vocal',
         monitorInput: false,
         inputGainDb: 0,
+        effects: createDefaultTrackEffects(),
+        takes: [],
+        compSegments: [],
         clips: []
       };
       return { ...p, nextTrackId: createdId + 1, tracks: [...p.tracks, track] };
@@ -336,6 +352,76 @@ export class ProjectStore {
     sampleRate?: number;
   }): void {
     this.mutate(false, (p) => ({ ...p, ...patch }));
+  }
+
+  public updateTrackEffects(trackId: number, effects: TrackEffectsParams, recordUndo = true): void {
+    this.mutate(recordUndo, (p) => ({
+      ...p,
+      tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, effects } : t))
+    }));
+  }
+
+  public addTake(trackId: number, take: VocalTake): void {
+    this.mutate(true, (p) => ({
+      ...p,
+      tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, takes: [...t.takes, take] } : t))
+    }));
+  }
+
+  public updateTake(trackId: number, takeId: string, patch: Partial<VocalTake>): void {
+    this.mutate(true, (p) => ({
+      ...p,
+      tracks: p.tracks.map((t) =>
+        t.id === trackId
+          ? { ...t, takes: t.takes.map((tk) => (tk.id === takeId ? { ...tk, ...patch } : tk)) }
+          : t
+      )
+    }));
+  }
+
+  public applyCompToTrack(trackId: number, segments: CompSegment[]): void {
+    this.mutate(true, (p) => {
+      const track = p.tracks.find((t) => t.id === trackId);
+      if (!track) return p;
+      let nextClipId = p.nextClipId;
+      const sr = p.sampleRate || 48000;
+      const compiledClips: AudioClip[] = [];
+
+      const sorted = [...segments].sort((a, b) => a.startSample - b.startSample);
+      for (let i = 0; i < sorted.length; i++) {
+        const seg = sorted[i];
+        const take = track.takes.find((tk) => tk.id === seg.takeId);
+        if (!take) continue;
+        const dur = Math.max(256, Math.round(seg.endSample - seg.startSample));
+        const offsetInTake = Math.max(0, Math.round(seg.startSample - take.startSample));
+        const xfadeSamples = Math.min(Math.floor(dur / 3), Math.round((seg.crossfadeMs / 1000) * sr));
+        compiledClips.push({
+          id: nextClipId++,
+          name: `${take.name} (Comp)`,
+          sourceId: take.sourceId,
+          sourceOffsetSamples: offsetInTake,
+          timelineStartSamples: Math.max(0, Math.round(seg.startSample)),
+          durationSamples: Math.min(dur, Math.max(256, take.durationSamples - offsetInTake)),
+          gainDb: 0,
+          fadeInSamples: i > 0 ? xfadeSamples : Math.min(xfadeSamples, 240),
+          fadeOutSamples: i < sorted.length - 1 ? xfadeSamples : Math.min(xfadeSamples, 240),
+          fadeCurve: 'equal_power',
+          muted: false
+        });
+      }
+
+      return {
+        ...p,
+        nextClipId,
+        tracks: p.tracks.map((t) =>
+          t.id === trackId ? { ...t, compSegments: sorted, clips: compiledClips } : t
+        )
+      };
+    });
+  }
+
+  public updateLyrics(lyrics: LyricsData, recordUndo = true): void {
+    this.mutate(recordUndo, (p) => ({ ...p, lyrics }));
   }
 }
 

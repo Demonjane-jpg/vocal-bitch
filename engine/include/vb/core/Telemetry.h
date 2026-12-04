@@ -14,6 +14,7 @@ struct TrackMeter {
     float peakR = 0.0f;
     float rmsL = 0.0f;
     float rmsR = 0.0f;
+    float gainReductionDb = 0.0f;
 };
 
 struct LiveWaveSample {

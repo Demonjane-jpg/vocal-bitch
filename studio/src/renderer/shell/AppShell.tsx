@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   AudioWaveform,
+  FileText,
   FolderOpen,
+  Layers,
   LayoutGrid,
   Lock,
   Mic,
@@ -14,9 +16,11 @@ import {
   Search,
   Settings,
   Sliders,
+  Sparkles,
   Square,
   Undo2,
-  Unlock
+  Unlock,
+  Wand2
 } from 'lucide-react';
 import { projectStore } from '../stores/projectStore';
 import { workspaceStore } from '../stores/workspaceStore';
@@ -142,8 +146,12 @@ export const AppShell: React.FC = () => {
   const navItems = [
     { label: 'Studio', icon: <LayoutGrid size={15} />, action: () => workspaceStore.loadBuiltinPreset('all_in_one') },
     { label: 'Record', icon: <Mic size={15} />, action: () => workspaceStore.openOrFocusWidget('record') },
+    { label: 'Takes', icon: <Layers size={15} />, action: () => workspaceStore.openOrFocusWidget('take_comp') },
     { label: 'Edit', icon: <AudioWaveform size={15} />, action: () => workspaceStore.openOrFocusWidget('timeline') },
+    { label: 'Effects', icon: <Sparkles size={15} />, action: () => workspaceStore.openOrFocusWidget('effects_rack') },
+    { label: 'Lyrics', icon: <FileText size={15} />, action: () => workspaceStore.openOrFocusWidget('lyrics') },
     { label: 'Mix', icon: <Sliders size={15} />, action: () => workspaceStore.openOrFocusWidget('mixer') },
+    { label: 'AI Tools', icon: <Wand2 size={15} />, action: () => workspaceStore.openOrFocusWidget('ai_generate') },
     { label: 'Themes', icon: <Palette size={15} />, action: () => workspaceStore.openOrFocusWidget('workspace_settings') },
     { label: 'Audio Setup', icon: <Settings size={15} />, action: () => workspaceStore.openOrFocusWidget('audio_device') }
   ];

@@ -300,8 +300,13 @@ export const TimelineWidget: React.FC<WidgetProps> = ({ complexity }) => {
     const origStart = hitClip.timelineStartSamples;
     const origDur = hitClip.durationSamples;
     const origOff = hitClip.sourceOffsetSamples;
+    let checkpointSaved = false;
 
     const onMove = (ev: MouseEvent) => {
+      if (!checkpointSaved) {
+        projectStore.pushUndoCheckpoint();
+        checkpointSaved = true;
+      }
       const dxSamples = ((ev.clientX - startX) / pxPerSec) * sampleRate;
       if (nearLeft) {
         const maxDelta = origDur - 512;

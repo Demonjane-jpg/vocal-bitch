@@ -1,7 +1,9 @@
 import type {
+  BackgroundCustomization,
   DetachedWindowState,
   DockDropZone,
   GraphicsPerfProfile,
+  PartialRestoreMode,
   WidgetComplexity,
   WidgetTypeId,
   WorkspaceLayoutState,
@@ -16,6 +18,7 @@ import {
   dockWidgetInTree,
   floatWidgetInWorkspace,
   locateWidgetInWorkspace,
+  mergeMissingWidgetsFromRoot,
   minimizeWidgetInWorkspace,
   nextLayoutId,
   removeWidgetAnywhere,
@@ -34,6 +37,7 @@ export interface WorkspaceSnapshot {
   layout: WorkspaceLayoutState;
   themeId: string;
   graphicsProfile: GraphicsPerfProfile;
+  background: BackgroundCustomization;
   isRecordingActive: boolean;
   canUndoLayout: boolean;
   canRedoLayout: boolean;
@@ -45,6 +49,12 @@ export class WorkspaceStore {
   private layout: WorkspaceLayoutState;
   private themeId = 'iridescent_glass';
   private graphicsProfile: GraphicsPerfProfile = 'balanced';
+  private background: BackgroundCustomization = {
+    mode: 'theme',
+    customColor: '#1a152e',
+    customGradient: 'linear-gradient(135deg, #2a1b4e 0%, #10182b 100%)',
+    overlayOpacity: 1
+  };
   private isRecordingActive = false;
   private undoStack: WorkspaceLayoutState[] = [];
   private redoStack: WorkspaceLayoutState[] = [];
@@ -67,6 +77,7 @@ export class WorkspaceStore {
       layout: this.layout,
       themeId: this.themeId,
       graphicsProfile: this.graphicsProfile,
+      background: this.background,
       isRecordingActive: this.isRecordingActive,
       canUndoLayout: this.undoStack.length > 0,
       canRedoLayout: this.redoStack.length > 0
@@ -80,7 +91,14 @@ export class WorkspaceStore {
 
   public syncDomTheme(): void {
     const theme = getThemeById(this.themeId);
-    let blur = theme.backdropBlurPx;
+    const effectiveTheme =
+      this.background.mode === 'solid'
+        ? { ...theme, appBgGradient: this.background.customColor }
+        : this.background.mode === 'gradient'
+        ? { ...theme, appBgGradient: this.background.customGradient }
+        : theme;
+
+    let blur = effectiveTheme.backdropBlurPx;
     let reduceMotion = false;
     if (this.graphicsProfile === 'low_resource') {
       blur = Math.min(blur, 4);
@@ -92,7 +110,7 @@ export class WorkspaceStore {
       blur = Math.min(blur, 6);
       reduceMotion = true;
     }
-    applyThemeToDocument(theme, blur, reduceMotion);
+    applyThemeToDocument(effectiveTheme, blur, reduceMotion);
   }
 
   private emit(broadcast = true): void {
@@ -179,10 +197,36 @@ export class WorkspaceStore {
     this.mutateLayout(true, () => found.build());
   }
 
-  public loadPresetFile(preset: WorkspacePresetFile): void {
-    this.mutateLayout(true, () => preset.layout);
-    if (preset.themeId) this.themeId = preset.themeId;
-    if (preset.graphicsProfile) this.graphicsProfile = preset.graphicsProfile;
+  public loadPresetFile(preset: WorkspacePresetFile, mode: PartialRestoreMode = 'replace_all'): void {
+    if (mode === 'theme_only') {
+      if (preset.themeId) this.themeId = preset.themeId;
+      if (preset.graphicsProfile) this.graphicsProfile = preset.graphicsProfile;
+      if (preset.background) this.background = preset.background;
+      this.emit(true);
+      return;
+    }
+
+    if (mode === 'add_missing_widgets' && preset.layout) {
+      this.mutateLayout(true, (curr) => ({
+        ...curr,
+        mainRoot: mergeMissingWidgetsFromRoot(curr.mainRoot, preset.layout!.mainRoot)
+      }));
+      return;
+    }
+
+    if (preset.layout) {
+      this.mutateLayout(true, () => preset.layout!);
+    }
+    if (mode === 'replace_all') {
+      if (preset.themeId) this.themeId = preset.themeId;
+      if (preset.graphicsProfile) this.graphicsProfile = preset.graphicsProfile;
+      if (preset.background) this.background = preset.background;
+      this.emit(true);
+    }
+  }
+
+  public setBackground(bg: Partial<BackgroundCustomization>): void {
+    this.background = { ...this.background, ...bg };
     this.emit(true);
   }
 

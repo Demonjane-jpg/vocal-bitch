@@ -10,6 +10,16 @@ include(cmake/FetchDeps.cmake)
 add_library(vb_engine_core STATIC
     src/core/DepImpl.cpp
     src/hal/AudioDeviceManager.cpp
+    src/dsp/BiquadFilter.cpp
+    src/dsp/ParametricEQ.cpp
+    src/dsp/NoiseGate.cpp
+    src/dsp/DeEsser.cpp
+    src/dsp/Compressor.cpp
+    src/dsp/Saturation.cpp
+    src/dsp/StereoDelay.cpp
+    src/dsp/AlgorithmicReverb.cpp
+    src/dsp/SpectralNoiseReducer.cpp
+    src/dsp/TrackEffectsChain.cpp
     src/io/WavIO.cpp
     src/io/CrashSafeRecorder.cpp
     src/io/WaveformCache.cpp
@@ -70,6 +80,7 @@ add_executable(vb_engine_tests
     tests/test_timeline_dsp.cpp
     tests/test_wav_and_recorder.cpp
     tests/test_device_enum.cpp
+    tests/test_dsp_effects.cpp
 )
 target_link_libraries(vb_engine_tests PRIVATE vb_engine_core Catch2::Catch2WithMain)
 if (MSVC)

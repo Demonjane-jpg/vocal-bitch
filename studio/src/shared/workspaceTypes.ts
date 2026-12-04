@@ -6,6 +6,11 @@ export type WidgetTypeId =
   | 'timeline'
   | 'mixer'
   | 'master'
+  | 'effects_rack'
+  | 'take_comp'
+  | 'lyrics'
+  | 'ai_generate'
+  | 'model_manager'
   | 'audio_device'
   | 'export'
   | 'widget_library'
@@ -114,12 +119,22 @@ export interface WorkspaceLayoutState {
   sidebarCollapsed: boolean;
 }
 
+export interface BackgroundCustomization {
+  mode: 'theme' | 'solid' | 'gradient';
+  customColor: string;
+  customGradient: string;
+  overlayOpacity: number;
+}
+
 export interface WorkspacePresetFile {
   schemaVersion: number;
   id: string;
   name: string;
   savedAt: string;
-  layout: WorkspaceLayoutState;
+  layout?: WorkspaceLayoutState;
   themeId?: string;
   graphicsProfile?: GraphicsPerfProfile;
+  background?: BackgroundCustomization;
 }
+
+export type PartialRestoreMode = 'replace_all' | 'layout_only' | 'theme_only' | 'add_missing_widgets';

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vb/core/Telemetry.h"
+#include "vb/dsp/SpectralNoiseReducer.h"
 #include "vb/hal/AudioDeviceManager.h"
 #include "vb/io/CrashSafeRecorder.h"
 #include "vb/io/WaveformCache.h"
@@ -62,6 +63,16 @@ public:
     // Source management (off audio thread)
     bool loadSource(const std::string& sourceId, const std::string& filePath, std::string& errorOut, size_t& framesOut, uint32_t& origRateOut);
     bool getPeaks(const std::string& sourceId, int64_t startSample, int64_t endSample, uint32_t numBins, std::vector<PeakPair>& peaksOut);
+    bool analyzeClipMetrics(const std::string& sourceId, int64_t startSample, int64_t endSample, ClipAnalysisMetrics& metricsOut);
+    DenoiseResult denoiseWavFile(
+        const std::string& inputPath,
+        const std::string& outputPath,
+        int64_t noiseStartSample,
+        int64_t noiseEndSample,
+        float strength,
+        float floorDb,
+        std::string& errorOut
+    );
 
     // Graph synchronization (called on control thread; swaps atomically into RT thread)
     void updateProjectGraph(

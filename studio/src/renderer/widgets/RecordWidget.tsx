@@ -69,11 +69,12 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity }) => {
         })) as { filePath: string; framesWritten: number; droppedFrames: number };
 
         if (activeRecMeta && stopRes.framesWritten > 0) {
+          const takeLabel = `Take (${new Date().toLocaleTimeString()})`;
           projectStore.addAssetAndClip(
             activeRecMeta.trackId,
             {
               sourceId: activeRecMeta.sourceId,
-              name: `Take (${new Date().toLocaleTimeString()})`,
+              name: takeLabel,
               relativePath: activeRecMeta.relativePath,
               absolutePath: stopRes.filePath,
               sampleRate: projSnap.project.sampleRate,
@@ -84,6 +85,17 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity }) => {
             },
             activeRecMeta.startSample
           );
+          projectStore.addTake(activeRecMeta.trackId, {
+            id: `take_${activeRecMeta.sourceId}`,
+            name: takeLabel,
+            sourceId: activeRecMeta.sourceId,
+            recordedAt: new Date().toISOString(),
+            startSample: activeRecMeta.startSample,
+            durationSamples: stopRes.framesWritten,
+            favorite: false,
+            rejected: false,
+            notes: ''
+          });
         }
         setActiveRecMeta(null);
       } catch (e) {
