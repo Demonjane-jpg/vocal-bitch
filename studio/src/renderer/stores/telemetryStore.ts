@@ -39,7 +39,11 @@ class TelemetryStore {
   public update(next: EngineTelemetryPayload): void {
     this.current = next;
     for (const cb of this.listeners) {
-      cb(next);
+      try {
+        cb(next);
+      } catch (err) {
+        console.error('[TelemetryStore listener error]', err);
+      }
     }
   }
 

@@ -3,22 +3,65 @@ import { RefreshCw, Wand2 } from 'lucide-react';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { projectStore } from '../stores/projectStore';
 
-export const AiRemixStudioWidget: React.FC<WidgetProps> = () => {
+interface ModelEntry {
+  id: string;
+  name: string;
+  weight_license: string;
+  installed: boolean;
+  commercial_use_allowed: boolean;
+  capabilities: string[];
+}
+
+const TASK_CAPABILITY: Record<'extend' | 'inpaint' | 'cover', string> = {
+  extend: 'extend',
+  inpaint: 'inpaint',
+  cover: 'cover'
+};
+
+export const AiRemixStudioWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
   const [task, setTask] = useState<'extend' | 'inpaint' | 'cover'>('extend');
+  const [models, setModels] = useState<ModelEntry[]>([]);
   const [modelId, setModelId] = useState('acestep-v15-xl-turbo');
   const [direction, setDirection] = useState<'append' | 'prepend'>('append');
-  const [durationSec, setDurationSec] = useState(30);
-  const [startSec, setStartSec] = useState(10);
-  const [endSec, setEndSec] = useState(20);
+  const [durationDraft, setDurationDraft] = useState('30');
+  const [startDraft, setStartDraft] = useState('10');
+  const [endDraft, setEndDraft] = useState('20');
   const [styleStrength, setStyleStrength] = useState(0.65);
   const [prompt, setPrompt] = useState('');
-  const [status, setStatus] = useState<string | null>(null);
+  const [lyrics, setLyrics] = useState('');
+  const [ackNonCommercial, setAckNonCommercial] = useState(false);
+  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
+  useEffect(() => {
+    let cancelled = false;
+    window.vbApi
+      ?.aiRequest('GET', `/models?capability=${TASK_CAPABILITY[task]}`)
+      .then((res) => {
+        if (cancelled) return;
+        const data = res as { models?: ModelEntry[] };
+        const list = Array.isArray(data?.models) ? data.models : [];
+        setModels(list);
+        if (list.length > 0 && !list.some((m) => m.id === modelId)) {
+          setModelId(list[0].id);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setModels([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [task, modelId]);
+
+  const currentModel = models.find((m) => m.id === modelId);
+  const needsConsent = Boolean(currentModel && !currentModel.commercial_use_allowed);
+
   const track =
+    (linkedTrackId != null ? projSnap.project.tracks.find((t) => t.id === linkedTrackId) : undefined) ??
     projSnap.project.tracks.find((t) => t.id === projSnap.selectedTrackId) ??
     projSnap.project.tracks[0];
   const clip =
@@ -26,18 +69,63 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = () => {
   const asset = clip ? projSnap.project.assets[clip.sourceId] : null;
 
   const submitTask = async () => {
-    if (!window.vbApi || !asset?.absolutePath) return;
-    setBusy(true);
+    if (!window.vbApi || !asset?.absolutePath || busy) return;
     setStatus(null);
+
+    const parsedDur = Number(durationDraft);
+    const durationSec = Number.isFinite(parsedDur)
+      ? Math.max(5, Math.min(180, Math.round(parsedDur)))
+      : 30;
+    const parsedStart = Number(startDraft);
+    const startSec = Number.isFinite(parsedStart) ? Math.max(0, parsedStart) : 0;
+    const parsedEnd = Number(endDraft);
+    const endSec = Number.isFinite(parsedEnd) ? Math.max(0, parsedEnd) : startSec + 10;
+
+    if (task === 'inpaint' && endSec <= startSec) {
+      setStatus({ text: 'Inpaint End (s) must be strictly greater than Start (s).', tone: 'err' });
+      return;
+    }
+    if (needsConsent && !ackNonCommercial) {
+      setStatus({ text: 'Please acknowledge the non-commercial model license first.', tone: 'err' });
+      return;
+    }
+
+    setDurationDraft(String(durationSec));
+    setStartDraft(String(startSec));
+    setEndDraft(String(endSec));
+    setBusy(true);
     try {
       const endpoint =
         task === 'extend' ? '/generate/extend' : task === 'inpaint' ? '/generate/inpaint' : '/generate/cover';
       const body =
         task === 'extend'
-          ? { model_id: modelId, source_wav_path: asset.absolutePath, direction, duration_sec: durationSec, prompt }
+          ? {
+              model_id: modelId,
+              source_wav_path: asset.absolutePath,
+              direction,
+              duration_sec: durationSec,
+              prompt: prompt.trim(),
+              lyrics,
+              acknowledge_non_commercial: ackNonCommercial
+            }
           : task === 'inpaint'
-          ? { model_id: modelId, source_wav_path: asset.absolutePath, start_sec: startSec, end_sec: endSec, prompt }
-          : { model_id: modelId, source_wav_path: asset.absolutePath, style_strength: styleStrength, prompt };
+          ? {
+              model_id: modelId,
+              source_wav_path: asset.absolutePath,
+              start_sec: startSec,
+              end_sec: endSec,
+              prompt: prompt.trim(),
+              lyrics,
+              acknowledge_non_commercial: ackNonCommercial
+            }
+          : {
+              model_id: modelId,
+              source_wav_path: asset.absolutePath,
+              style_strength: Math.max(0.1, Math.min(1.0, styleStrength)),
+              prompt: prompt.trim(),
+              lyrics,
+              acknowledge_non_commercial: ackNonCommercial
+            };
 
       const res = (await window.vbApi.aiRequest('POST', endpoint, body)) as {
         accepted?: boolean;
@@ -45,9 +133,12 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = () => {
         job_id?: string;
         message?: string;
       };
-      setStatus(res.message || `Job ${res.job_id ?? ''} status: ${res.status}`);
+      setStatus({
+        text: res.message || `Job ${res.job_id ?? ''} status: ${res.status}`,
+        tone: res.accepted ? 'ok' : 'warn'
+      });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Milestone D request failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Remix request failed.', tone: 'err' });
     } finally {
       setBusy(false);
     }
@@ -55,7 +146,7 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
-      <div style={{ display: 'flex', gap: 6 }}>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
         {(['extend', 'inpaint', 'cover'] as const).map((t) => (
           <button
             key={t}
@@ -71,15 +162,36 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = () => {
         Source Audio: <strong>{asset ? asset.name : 'Select a clip in Timeline'}</strong>
       </div>
 
-      <select className="vb-select" value={modelId} onChange={(e) => setModelId(e.target.value)}>
-        <option value="acestep-v15-xl-turbo">ACE-Step 1.5 XL Turbo (MIT)</option>
-        <option value="acestep-v15-xl-sft">ACE-Step 1.5 XL SFT (MIT)</option>
-        <option value="heartmula-oss-3b">HeartMuLa OSS 3B (Apache-2.0)</option>
+      <select
+        aria-label="Remix model"
+        className="vb-select"
+        value={modelId}
+        onChange={(e) => {
+          setModelId(e.target.value);
+          setAckNonCommercial(false);
+        }}
+      >
+        {models.length > 0 ? (
+          models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name} ({m.weight_license}{m.installed ? ' · Installed' : ' · Not Installed'})
+            </option>
+          ))
+        ) : (
+          <>
+            <option value="acestep-v15-xl-turbo">ACE-Step 1.5 XL Turbo (MIT)</option>
+            <option value="acestep-v15-xl-sft">ACE-Step 1.5 XL SFT (MIT)</option>
+          </>
+        )}
       </select>
 
       {task === 'extend' && (
-        <div style={{ display: 'flex', gap: 6 }}>
-          <select className="vb-select" value={direction} onChange={(e) => setDirection(e.target.value as 'append' | 'prepend')}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <select
+            className="vb-select"
+            value={direction}
+            onChange={(e) => setDirection(e.target.value as 'append' | 'prepend')}
+          >
             <option value="append">Extend After</option>
             <option value="prepend">Intro Before</option>
           </select>
@@ -87,31 +199,49 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = () => {
             type="number"
             className="vb-input"
             min={5}
-            max={120}
-            value={durationSec}
-            onChange={(e) => setDurationSec(Number(e.target.value))}
+            max={180}
+            step={1}
+            value={durationDraft}
+            onChange={(e) => setDurationDraft(e.target.value)}
             style={{ width: 85 }}
+            aria-label="Extension duration in seconds"
           />
-          <span style={{ alignSelf: 'center', fontSize: 11 }}>sec</span>
+          <span style={{ fontSize: 11 }}>sec</span>
         </div>
       )}
 
       {task === 'inpaint' && (
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <label>
-            Start (s)
-            <input type="number" className="vb-input" value={startSec} onChange={(e) => setStartSec(Number(e.target.value))} style={{ width: 70 }} />
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span>Start (s)</span>
+            <input
+              type="number"
+              className="vb-input"
+              min={0}
+              step={0.5}
+              value={startDraft}
+              onChange={(e) => setStartDraft(e.target.value)}
+              style={{ width: 74 }}
+            />
           </label>
-          <label>
-            End (s)
-            <input type="number" className="vb-input" value={endSec} onChange={(e) => setEndSec(Number(e.target.value))} style={{ width: 70 }} />
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span>End (s)</span>
+            <input
+              type="number"
+              className="vb-input"
+              min={0}
+              step={0.5}
+              value={endDraft}
+              onChange={(e) => setEndDraft(e.target.value)}
+              style={{ width: 74 }}
+            />
           </label>
         </div>
       )}
 
       {task === 'cover' && (
-        <label>
-          Style Transformation Strength ({Math.round(styleStrength * 100)}%)
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+          <span>Style Transformation Strength ({Math.round(styleStrength * 100)}%)</span>
           <input
             type="range"
             min={0.1}
@@ -131,12 +261,53 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = () => {
         onChange={(e) => setPrompt(e.target.value)}
       />
 
-      <button className="vb-btn vb-btn-primary" disabled={!asset?.absolutePath || busy} onClick={() => void submitTask()}>
+      {complexity === 'advanced' && (
+        <textarea
+          className="vb-input"
+          rows={3}
+          placeholder="Optional target lyrics for section replacement / cover..."
+          value={lyrics}
+          onChange={(e) => setLyrics(e.target.value)}
+          style={{ resize: 'vertical', fontFamily: 'inherit' }}
+        />
+      )}
+
+      {needsConsent && currentModel && (
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--vb-warning)' }}>
+          <input
+            type="checkbox"
+            checked={ackNonCommercial}
+            onChange={(e) => setAckNonCommercial(e.target.checked)}
+          />
+          Acknowledge non-commercial license ({currentModel.weight_license}).
+        </label>
+      )}
+
+      <button
+        className="vb-btn vb-btn-primary"
+        disabled={!asset?.absolutePath || busy || (needsConsent && !ackNonCommercial)}
+        onClick={() => void submitTask()}
+      >
         {task === 'cover' ? <RefreshCw size={13} /> : <Wand2 size={13} />}{' '}
         {busy ? 'Submitting...' : `Run ${task === 'extend' ? 'Extension' : task === 'inpaint' ? 'Inpaint' : 'Cover Remix'}`}
       </button>
 
-      {status && <div style={{ fontSize: 11.5, color: 'var(--vb-warning)' }}>{status}</div>}
+      {status && (
+        <div
+          style={{
+            fontSize: 11.5,
+            wordBreak: 'break-word',
+            color:
+              status.tone === 'err'
+                ? 'var(--vb-danger)'
+                : status.tone === 'ok'
+                ? 'var(--vb-success)'
+                : 'var(--vb-warning)'
+          }}
+        >
+          {status.text}
+        </div>
+      )}
     </div>
   );
 };

@@ -166,7 +166,7 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
     type: 'ai_remix_studio',
     title: 'AI Extend, Inpaint & Cover',
     category: 'Technical',
-    description: 'Milestone D audio-conditioned song extension, section replacement, and style remixing.',
+    description: 'Audio-conditioned song extension, section replacement, and style remixing.',
     icon: <RefreshCw size={14} />,
     allowMultiple: false,
     defaultComplexity: 'standard',
@@ -234,9 +234,9 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
   },
   export: {
     type: 'export',
-    title: 'Export WAV',
+    title: 'Export Audio',
     category: 'Technical',
-    description: 'Sample-accurate offline mixdown to 16-bit (TPDF dither), 24-bit, or 32-bit float WAV.',
+    description: 'Offline mixdown to WAV (16/24/32f), FLAC, OGG, MP3, AAC, plus batch stem export.',
     icon: <Download size={14} />,
     allowMultiple: false,
     defaultComplexity: 'standard',
@@ -266,7 +266,7 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
     type: 'system_monitor',
     title: 'Resource Monitor',
     category: 'Technical',
-    description: 'Real audio engine latency/XRuns and NVML RTX 4090 / CPU/RAM telemetry.',
+    description: 'Real audio engine latency/XRuns and live GPU / CPU / RAM hardware telemetry.',
     icon: <Cpu size={14} />,
     allowMultiple: false,
     defaultComplexity: 'standard',
@@ -405,5 +405,20 @@ export const WIDGET_REGISTRY: Record<WidgetTypeId, WidgetMeta> = {
 };
 
 export function getWidgetMeta(type: WidgetTypeId): WidgetMeta {
-  return WIDGET_REGISTRY[type];
+  const found = WIDGET_REGISTRY[type];
+  if (found) return found;
+  return {
+    type,
+    title: `Unknown Widget (${String(type)})`,
+    category: 'Workspace',
+    description: 'Unrecognized widget type from an external workspace file.',
+    icon: <LayoutGrid size={14} />,
+    allowMultiple: false,
+    defaultComplexity: 'standard',
+    render: () => (
+      <div style={{ padding: 12, fontSize: 12, color: 'var(--vb-text-muted)' }}>
+        Unknown widget type <code>{String(type)}</code>. You can safely close this panel.
+      </div>
+    )
+  };
 }

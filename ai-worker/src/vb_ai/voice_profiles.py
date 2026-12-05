@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 import math
-import os
 from pathlib import Path
+import re
+import threading
 import time
 from typing import Any, Dict, List, Optional
 import uuid
@@ -14,17 +15,21 @@ import uuid
 import numpy as np
 import soundfile as sf
 
+from ._storage_utils import atomic_write_json, ensure_inside_dir, strip_env_path, validate_safe_id
 from .job_queue import JobQueue
 from .model_manager import ModelManager
 
+_PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_VC_CAPABILITIES = {"voice_conversion", "singing_voice_conversion", "zero_shot_svc"}
+
 
 def get_default_voice_profiles_dir() -> Path:
-    override = os.environ.get("VB_VOICE_PROFILES_DIR")
-    if override:
-        return Path(override)
-    local_app = os.environ.get("LOCALAPPDATA")
-    if local_app:
-        return Path(local_app) / "VocalBitch" / "voice_profiles"
+    override = strip_env_path("VB_VOICE_PROFILES_DIR")
+    if override is not None:
+        return override
+    local_app = strip_env_path("LOCALAPPDATA")
+    if local_app is not None:
+        return local_app / "VocalBitch" / "voice_profiles"
     return Path.home() / ".vocalbitch" / "voice_profiles"
 
 
@@ -32,32 +37,51 @@ _NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
 def _hz_to_note_name(hz: float) -> str:
-    if hz <= 0:
+    if not isinstance(hz, (int, float)) or not math.isfinite(hz) or hz <= 0.0:
         return "N/A"
     midi = int(round(69.0 + 12.0 * math.log2(hz / 440.0)))
     octave = (midi // 12) - 1
     return f"{_NOTE_NAMES[midi % 12]}{octave}"
 
 
+def _safe_float_created(item: Dict[str, Any]) -> float:
+    val = item.get("created_at", 0.0)
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def analyze_vocal_reference(wav_path: str | Path) -> Dict[str, Any]:
     """Inspect a real WAV file with numpy + soundfile for pitch range, dynamics, clipping, and noise."""
+    raw_str = str(wav_path)
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise ValueError("Invalid reference audio file path.")
     path = Path(wav_path)
     if not path.is_file():
         raise FileNotFoundError(f"Reference audio file not found: {path}")
 
-    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    try:
+        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    except sf.SoundFileError as exc:
+        raise ValueError(f"Invalid or unsupported audio file: {exc}") from exc
+
     if data.size == 0 or sr <= 0:
         raise ValueError("Reference WAV file contains no audio samples.")
+    if not np.all(np.isfinite(data)):
+        raise ValueError("Reference WAV file contains NaN or Inf samples.")
 
-    mono = np.mean(data, axis=1).astype(np.float32)
+    data64 = data.astype(np.float64)
+    mono = np.mean(data64, axis=1)
     n_samples = int(mono.shape[0])
-    duration_sec = round(float(n_samples / sr), 3)
+    duration_sec = round(float(n_samples / float(sr)), 3)
 
-    peak_amp = float(np.max(np.abs(mono)))
+    peak_amp = float(np.max(np.abs(data64)))
     rms_amp = float(np.sqrt(np.mean(mono * mono)))
-    peak_dbfs = round(20.0 * math.log10(max(peak_amp, 1e-9)), 2)
-    rms_dbfs = round(20.0 * math.log10(max(rms_amp, 1e-9)), 2)
-    clipping_count = int(np.sum(np.abs(mono) >= 0.99))
+    peak_dbfs = round(20.0 * math.log10(max(1e-9, peak_amp)), 2)
+    rms_dbfs = round(20.0 * math.log10(max(1e-9, rms_amp)), 2)
+    clipping_count = int(np.sum(np.abs(data) >= 0.99))
 
     # Frame-level energy percentiles for honest SNR estimate (25 ms frames)
     frame_len = max(int(sr * 0.025), 64)
@@ -66,7 +90,7 @@ def analyze_vocal_reference(wav_path: str | Path) -> Dict[str, Any]:
     for start in range(0, max(1, n_samples - frame_len + 1), hop_len):
         seg = mono[start : start + frame_len]
         r = float(np.sqrt(np.mean(seg * seg)))
-        frame_dbs.append(20.0 * math.log10(max(r, 1e-9)))
+        frame_dbs.append(20.0 * math.log10(max(1e-9, r)))
 
     if frame_dbs:
         noise_floor_db = float(np.percentile(frame_dbs, 10))
@@ -75,15 +99,25 @@ def analyze_vocal_reference(wav_path: str | Path) -> Dict[str, Any]:
     else:
         snr_estimate_db = 0.0
 
-    # Autocorrelation F0 estimation across 40 ms windows (65 Hz .. 1000 Hz)
+    # Window-normalized FFT autocorrelation F0 estimation across 40 ms windows (65 Hz .. 1000 Hz)
+    # Normalizing by the Hann window's autocorrelation + requiring a strict local peak after
+    # the first zero-crossing prevents bass/baritone vocals (65-110 Hz) from snapping to 1000 Hz
+    # and reduces complexity from O(W^2) to O(W log W).
     win_len = max(int(sr * 0.040), 256)
     win_hop = max(int(sr * 0.020), 128)
     min_lag = max(2, int(sr / 1000.0))
-    max_lag = min(win_len // 2, int(sr / 65.0))
+    max_lag = min(win_len - 2, int(sr / 65.0))
+    # Cap max_lag so window overlap remains well-conditioned (>= 25% of win_len)
+    max_lag = min(max_lag, int(win_len * 0.72))
     f0_values: List[float] = []
 
-    if max_lag > min_lag and n_samples >= win_len:
-        window = np.hanning(win_len).astype(np.float32)
+    if max_lag > min_lag + 1 and n_samples >= win_len:
+        window = np.hanning(win_len + 1)[:-1].astype(np.float64)
+        nfft = 1 << (2 * win_len - 1).bit_length()
+        wf = np.fft.rfft(window, n=nfft)
+        win_acf = np.fft.irfft(wf * np.conj(wf), n=nfft)[:win_len]
+        win_acf_norm = np.maximum(win_acf / max(win_acf[0], 1e-12), 1e-4)
+
         for start in range(0, n_samples - win_len + 1, win_hop):
             seg = mono[start : start + win_len]
             seg_rms = float(np.sqrt(np.mean(seg * seg)))
@@ -91,17 +125,45 @@ def analyze_vocal_reference(wav_path: str | Path) -> Dict[str, Any]:
                 continue
             w = (seg - float(np.mean(seg))) * window
             energy = float(np.dot(w, w))
-            if energy <= 1e-9:
+            if energy <= 1e-12:
                 continue
-            acf = np.correlate(w, w, mode="full")[win_len - 1 :] / energy
-            search = acf[min_lag : max_lag + 1]
-            if search.size == 0:
+            spec = np.fft.rfft(w, n=nfft)
+            raw_acf = np.fft.irfft(spec * np.conj(spec), n=nfft)[:win_len] / energy
+            acf = raw_acf / win_acf_norm
+
+            # Find first zero-crossing to skip the lag-0 main lobe (critical for bass F0 < 120 Hz)
+            non_pos = np.flatnonzero(acf[1 : max_lag + 1] <= 0.0)
+            if non_pos.size == 0:
                 continue
-            best_idx = int(np.argmax(search))
-            best_val = float(search[best_idx])
+            first_zero = int(non_pos[0]) + 1
+            search_lo = max(min_lag, first_zero)
+            if search_lo >= max_lag:
+                continue
+
+            sub = acf[search_lo - 1 : max_lag + 2]
+            if sub.size < 3:
+                continue
+            mid = sub[1:-1]
+            is_peak = (mid > sub[:-2]) & (mid >= sub[2:])
+            peak_indices = np.flatnonzero(is_peak)
+            if peak_indices.size == 0:
+                continue
+
+            best_rel = int(peak_indices[int(np.argmax(mid[peak_indices]))])
+            best_val = float(mid[best_rel])
             if best_val >= 0.55:
-                lag = min_lag + best_idx
-                f0_values.append(float(sr / lag))
+                lag_int = search_lo + best_rel
+                # Parabolic interpolation around peak for sub-sample frequency accuracy
+                y0 = float(acf[lag_int - 1])
+                y1 = float(acf[lag_int])
+                y2 = float(acf[lag_int + 1])
+                denom = y0 - 2.0 * y1 + y2
+                delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-12 else 0.0
+                lag = lag_int + max(-0.5, min(0.5, delta))
+                if lag > 0.0:
+                    f0 = float(sr) / lag
+                    if 60.0 <= f0 <= 1050.0:
+                        f0_values.append(f0)
 
     if f0_values:
         min_f0 = round(float(min(f0_values)), 2)
@@ -264,29 +326,38 @@ class VoiceProfileManager:
     def __init__(self, profiles_dir: Path | None = None) -> None:
         self.profiles_dir = profiles_dir or get_default_voice_profiles_dir()
         self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
 
     def _profile_path(self, profile_id: str) -> Path:
-        safe_id = "".join(ch for ch in profile_id if ch.isalnum() or ch in ("_", "-"))
-        return self.profiles_dir / f"{safe_id}.json"
+        safe_id = validate_safe_id(profile_id, _PROFILE_ID_RE, "voice profile id")
+        return ensure_inside_dir(self.profiles_dir, self.profiles_dir / f"{safe_id}.json")
 
     def list_profiles(self) -> List[Dict[str, Any]]:
         profiles: List[Dict[str, Any]] = []
-        for path in sorted(self.profiles_dir.glob("*.json")):
-            try:
-                profiles.append(json.loads(path.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError):
-                continue
-        profiles.sort(key=lambda item: float(item.get("created_at", 0.0)), reverse=True)
+        with self._lock:
+            for path in sorted(self.profiles_dir.glob("vp_*.json")):
+                try:
+                    parsed = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        profiles.append(parsed)
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+        profiles.sort(key=_safe_float_created, reverse=True)
         return profiles
 
     def get_profile(self, profile_id: str) -> Optional[Dict[str, Any]]:
-        path = self._profile_path(profile_id)
-        if not path.is_file():
-            return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            path = self._profile_path(profile_id)
+        except ValueError:
             return None
+        with self._lock:
+            if not path.is_file():
+                return None
+            try:
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+                return parsed if isinstance(parsed, dict) else None
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                return None
 
     def create_profile(
         self,
@@ -301,50 +372,60 @@ class VoiceProfileManager:
             raise PermissionError(
                 "Explicit voice-owner consent confirmation is required to create a personal voice profile."
             )
-        clean_name = name.strip()
+        clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("Voice profile name must not be empty.")
 
+        clean_ref = (reference_wav_path or "").strip() or None
         now = time.time()
-        pid = f"vp_{uuid.uuid4().hex[:10]}"
-        summary = None
-        if reference_wav_path:
-            summary = analyze_vocal_reference(reference_wav_path)
+        pid = f"vp_{uuid.uuid4().hex[:16]}"
+        summary = analyze_vocal_reference(clean_ref) if clean_ref else None
 
         profile = VoiceProfile(
             id=pid,
             name=clean_name,
-            style_variant=style_variant.strip() or "natural",
+            style_variant=(style_variant or "").strip() or "natural",
             consent_confirmed=True,
-            owner_declaration=owner_declaration.strip()
+            owner_declaration=(owner_declaration or "").strip()
             or "Vocal owner consent recorded locally.",
             created_at=now,
             updated_at=now,
-            reference_wav_path=str(reference_wav_path) if reference_wav_path else None,
+            reference_wav_path=clean_ref,
             acoustic_summary=summary,
-            tags=list(tags or []),
+            tags=[str(t).strip() for t in (tags or []) if str(t).strip()],
         )
         data = profile.to_dict()
-        self._profile_path(pid).write_text(json.dumps(data, indent=2), encoding="utf-8")
+        with self._lock:
+            atomic_write_json(self._profile_path(pid), data)
         return data
 
     def attach_reference_analysis(self, profile_id: str, wav_path: str) -> Dict[str, Any]:
-        existing = self.get_profile(profile_id)
-        if not existing:
+        path = self._profile_path(profile_id)
+        if not self.get_profile(profile_id):
             raise KeyError(f"Voice profile '{profile_id}' not found.")
         summary = analyze_vocal_reference(wav_path)
-        existing["reference_wav_path"] = str(wav_path)
-        existing["acoustic_summary"] = summary
-        existing["updated_at"] = time.time()
-        self._profile_path(profile_id).write_text(json.dumps(existing, indent=2), encoding="utf-8")
-        return existing
+        with self._lock:
+            if not path.is_file():
+                raise KeyError(f"Voice profile '{profile_id}' not found.")
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict):
+                raise KeyError(f"Voice profile '{profile_id}' is corrupted.")
+            existing["reference_wav_path"] = str(wav_path).strip()
+            existing["acoustic_summary"] = summary
+            existing["updated_at"] = time.time()
+            atomic_write_json(path, existing)
+            return existing
 
     def delete_profile(self, profile_id: str) -> bool:
-        path = self._profile_path(profile_id)
-        if not path.is_file():
+        try:
+            path = self._profile_path(profile_id)
+        except ValueError:
             return False
-        path.unlink()
-        return True
+        with self._lock:
+            if not path.is_file():
+                return False
+            path.unlink(missing_ok=True)
+            return True
 
 
 def submit_voice_conversion(
@@ -355,8 +436,18 @@ def submit_voice_conversion(
     target_id: str,
     model_id: str = "seed-vc-singing",
     pitch_shift_semitones: int = 0,
+    acknowledge_non_commercial: bool = False,
 ) -> Dict[str, Any]:
     """Validate consent, target profile/synthetic vocalist, source audio, and installed conversion weights."""
+    if not isinstance(pitch_shift_semitones, int) or isinstance(pitch_shift_semitones, bool):
+        raise ValueError("pitch_shift_semitones must be an integer between -24 and 24.")
+    if pitch_shift_semitones < -24 or pitch_shift_semitones > 24:
+        raise ValueError("pitch_shift_semitones must be between -24 and 24.")
+
+    if not isinstance(source_wav_path, str) or not source_wav_path.strip() or "\x00" in source_wav_path:
+        raise ValueError("Invalid source WAV file path.")
+
+    profile: Optional[Dict[str, Any]] = None
     is_synthetic = any(v["id"] == target_id for v in SYNTHETIC_VOCALISTS)
     if not is_synthetic:
         profile = profile_mgr.get_profile(target_id)
@@ -369,6 +460,22 @@ def submit_voice_conversion(
     if not src.is_file():
         raise FileNotFoundError(f"Source WAV file not found: {source_wav_path}")
 
+    entry = mgr.get_entry(model_id)
+    if entry is None:
+        return {
+            "accepted": False,
+            "status": "unknown_model",
+            "model_id": model_id,
+            "message": f"Unknown voice conversion model '{model_id}'.",
+        }
+    if not (_VC_CAPABILITIES & set(entry.capabilities)):
+        return {
+            "accepted": False,
+            "status": "unsupported_capability",
+            "model_id": model_id,
+            "message": f"Model '{entry.name}' does not support singing voice conversion.",
+        }
+
     if not mgr.is_installed(model_id):
         return {
             "accepted": False,
@@ -380,6 +487,22 @@ def submit_voice_conversion(
                 "Download it from AI Model Manager to run offline singing voice conversion."
             ),
         }
+
+    if not entry.commercial_use_allowed and not acknowledge_non_commercial:
+        return {
+            "accepted": False,
+            "status": "license_acknowledgment_required",
+            "model_id": entry.id,
+            "license": entry.weight_license,
+            "message": entry.license_note,
+        }
+
+    if profile is not None:
+        ref_path = (profile.get("reference_wav_path") or "").strip()
+        if not ref_path or not Path(ref_path).is_file():
+            raise ValueError(
+                "Target personal voice profile needs an analyzed reference WAV file before conversion."
+            )
 
     async def _run_conversion(rec: Any) -> Dict[str, Any]:
         rec.stage = f"Loading '{model_id}' ({target_id}, shift {pitch_shift_semitones:+d} st)"

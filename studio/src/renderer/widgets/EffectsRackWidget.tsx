@@ -6,6 +6,7 @@ import type { EngineTelemetryPayload } from '../../shared/ipcTypes';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { projectStore } from '../stores/projectStore';
 import { telemetryStore } from '../stores/telemetryStore';
+import { workspaceStore } from '../stores/workspaceStore';
 
 function evalBiquadMagDb(
   type: 'hpf' | 'lowShelf' | 'peak' | 'highShelf',
@@ -15,8 +16,9 @@ function evalBiquadMagDb(
   testFreq: number,
   sr = 48000
 ): number {
-  const w0 = (2 * Math.PI * Math.min(sr * 0.48, Math.max(15, freqHz))) / sr;
-  const w = (2 * Math.PI * testFreq) / sr;
+  const safeSr = Math.max(8000, sr);
+  const w0 = (2 * Math.PI * Math.min(safeSr * 0.48, Math.max(15, freqHz))) / safeSr;
+  const w = (2 * Math.PI * testFreq) / safeSr;
   const cosW0 = Math.cos(w0);
   const sinW0 = Math.sin(w0);
   const alpha = sinW0 / (2 * Math.max(0.1, q));
@@ -59,107 +61,142 @@ function evalBiquadMagDb(
   return 20 * Math.log10(Math.max(1e-5, mag));
 }
 
-export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
+export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
+  const [wsSnap, setWsSnap] = useState(() => workspaceStore.getSnapshot());
   const [telemetry, setTelemetry] = useState<EngineTelemetryPayload>(() => telemetryStore.get());
-  const [denoiseStatus, setDenoiseStatus] = useState<string | null>(null);
+  const [denoiseStatus, setDenoiseStatus] = useState<{ text: string; isError: boolean } | null>(null);
   const [denoiseBusy, setDenoiseBusy] = useState(false);
+  const [canvasWidth, setCanvasWidth] = useState(420);
   const eqCanvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
+  useEffect(() => workspaceStore.subscribe(setWsSnap), []);
   useEffect(() => telemetryStore.subscribe(setTelemetry), []);
 
+  useEffect(() => {
+    const el = eqCanvasRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.max(120, Math.round(entry.contentRect.width));
+        setCanvasWidth(w);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const track =
+    (linkedTrackId != null ? projSnap.project.tracks.find((t) => t.id === linkedTrackId) : undefined) ??
     projSnap.project.tracks.find((t) => t.id === projSnap.selectedTrackId) ??
     projSnap.project.tracks[0];
 
   const fx = track?.effects;
+  const sr = projSnap.project.sampleRate || 48000;
   const meter = telemetry.trackMeters.find((m) => m.trackId === track?.id);
-  const grDb = meter?.gainReductionDb ?? 0;
+  const grDb = Number.isFinite(meter?.gainReductionDb) ? meter!.gainReductionDb! : 0;
 
   useEffect(() => {
     const canvas = eqCanvasRef.current;
     if (!canvas || !fx) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.clearRect(0, 0, w, h);
+
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = Math.max(120, canvas.clientWidth || canvasWidth);
+    const cssH = 64;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
 
     const css = getComputedStyle(document.documentElement);
     const grid = css.getPropertyValue('--vb-timeline-grid').trim() || 'rgba(128,108,184,0.2)';
-    const accent = css.getPropertyValue('--vb-accent-primary').trim() || '#A66BE8';
+    const accent = css.getPropertyValue('--vb-accent-primary').trim() || '#7B3AC8';
 
     // 0 dB line
     ctx.strokeStyle = grid;
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, h / 2);
-    ctx.lineTo(w, h / 2);
+    ctx.moveTo(0, cssH / 2);
+    ctx.lineTo(cssW, cssH / 2);
     ctx.stroke();
 
     ctx.strokeStyle = fx.eq.enabled && !fx.bypassAll ? accent : grid;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    for (let px = 0; px < w; px++) {
-      const freq = 20 * Math.pow(1000, px / Math.max(1, w - 1));
+    for (let px = 0; px < cssW; px++) {
+      const freq = 20 * Math.pow(1000, px / Math.max(1, cssW - 1));
       let db = 0;
       if (fx.eq.enabled && !fx.bypassAll) {
-        if (fx.eq.hpf.enabled) db += evalBiquadMagDb('hpf', fx.eq.hpf.freqHz, 0, fx.eq.hpf.q, freq);
-        if (fx.eq.lowShelf.enabled) db += evalBiquadMagDb('lowShelf', fx.eq.lowShelf.freqHz, fx.eq.lowShelf.gainDb, fx.eq.lowShelf.q, freq);
-        if (fx.eq.mid1.enabled) db += evalBiquadMagDb('peak', fx.eq.mid1.freqHz, fx.eq.mid1.gainDb, fx.eq.mid1.q, freq);
-        if (fx.eq.mid2.enabled) db += evalBiquadMagDb('peak', fx.eq.mid2.freqHz, fx.eq.mid2.gainDb, fx.eq.mid2.q, freq);
-        if (fx.eq.highShelf.enabled) db += evalBiquadMagDb('highShelf', fx.eq.highShelf.freqHz, fx.eq.highShelf.gainDb, fx.eq.highShelf.q, freq);
+        if (fx.eq.hpf.enabled) db += evalBiquadMagDb('hpf', fx.eq.hpf.freqHz, 0, fx.eq.hpf.q, freq, sr);
+        if (fx.eq.lowShelf.enabled) db += evalBiquadMagDb('lowShelf', fx.eq.lowShelf.freqHz, fx.eq.lowShelf.gainDb, fx.eq.lowShelf.q, freq, sr);
+        if (fx.eq.mid1.enabled) db += evalBiquadMagDb('peak', fx.eq.mid1.freqHz, fx.eq.mid1.gainDb, fx.eq.mid1.q, freq, sr);
+        if (fx.eq.mid2.enabled) db += evalBiquadMagDb('peak', fx.eq.mid2.freqHz, fx.eq.mid2.gainDb, fx.eq.mid2.q, freq, sr);
+        if (fx.eq.highShelf.enabled) db += evalBiquadMagDb('highShelf', fx.eq.highShelf.freqHz, fx.eq.highShelf.gainDb, fx.eq.highShelf.q, freq, sr);
       }
       const clamped = Math.max(-18, Math.min(18, db));
-      const y = h / 2 - (clamped / 18) * (h * 0.44);
+      const y = cssH / 2 - (clamped / 18) * (cssH * 0.44);
       if (px === 0) ctx.moveTo(px, y);
       else ctx.lineTo(px, y);
     }
     ctx.stroke();
-  }, [fx]);
+  }, [fx, sr, canvasWidth, wsSnap.themeId]);
 
   if (!track || !fx) {
     return <div style={{ fontSize: 12 }}>Select a track to edit vocal effects.</div>;
   }
 
-  const updateFx = (next: TrackEffectsParams) => {
-    projectStore.updateTrackEffects(track.id, next, true);
+  // Discrete toggles/presets record undo; sliders checkpoint once onPointerDown/onKeyDown
+  const updateFx = (next: TrackEffectsParams, recordUndo = true) => {
+    projectStore.updateTrackEffects(track.id, next, recordUndo);
   };
+  const beginSliderEdit = () => projectStore.pushUndoCheckpoint();
 
   const applyPreset = (presetId: string) => {
     const p = VOCAL_PRESETS.find((v) => v.id === presetId);
-    if (p) updateFx(structuredClone(p.effects));
+    if (p) updateFx(JSON.parse(JSON.stringify(p.effects)) as TrackEffectsParams, true);
   };
 
   const runNonDestructiveDenoise = async () => {
-    if (!window.vbApi) return;
-    const clip =
-      track.clips.find((c) => c.id === projSnap.selectedClipId) ?? track.clips[0];
+    if (!window.vbApi || denoiseBusy) return;
+    const clip = track.clips.find((c) => c.id === projSnap.selectedClipId) ?? track.clips[0];
     if (!clip) {
-      setDenoiseStatus('Select or place an audio clip on this track first.');
+      setDenoiseStatus({ text: 'Select or place an audio clip on this track first.', isError: true });
       return;
     }
     const asset = projSnap.project.assets[clip.sourceId];
-    if (!asset) return;
+    if (!asset?.absolutePath) {
+      setDenoiseStatus({ text: 'Audio asset file path is missing.', isError: true });
+      return;
+    }
 
     setDenoiseBusy(true);
     setDenoiseStatus(null);
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, `${track.name}_denoised`);
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(projSnap.projectDir, 'renders', `${track.name}_denoised`)
+        : await window.vbApi.prepareRecordingPath(projSnap.projectDir, `${track.name}_denoised`);
+
+      const origSr = asset.originalSampleRate || asset.sampleRate || sr;
       const res = (await window.vbApi.engineCall('audio.denoiseWav', {
         inputPath: asset.absolutePath,
         outputPath: target.filePath,
         noiseStartSample: 0,
-        noiseEndSample: Math.min(asset.frameCount, Math.round(asset.sampleRate * 0.5)),
+        noiseEndSample: Math.max(0, Math.round(origSr * 0.5)),
         strength: 0.72,
         floorDb: -28
-      })) as { outputPath: string; frameCount: number; snrImprovementDb: number };
+      })) as { outputPath: string; frameCount: number; snrImprovementDb?: number };
 
-      await window.vbApi.engineCall('audio.loadSource', {
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
         sourceId: target.sourceId,
         filePath: res.outputPath
-      });
+      })) as { frameCount?: number; originalSampleRate?: number };
 
+      const frameCount = Number.isFinite(loaded?.frameCount) ? loaded.frameCount! : res.frameCount;
       projectStore.addAssetAndClip(
         track.id,
         {
@@ -167,38 +204,53 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
           name: `${clip.name} (Cleaned)`,
           relativePath: target.relativePath,
           absolutePath: res.outputPath,
-          sampleRate: projSnap.project.sampleRate,
-          originalSampleRate: asset.sampleRate,
-          frameCount: res.frameCount,
+          sampleRate: sr,
+          originalSampleRate: loaded?.originalSampleRate ?? origSr,
+          frameCount,
           isOriginalRecording: false,
           createdAt: new Date().toISOString()
         },
         clip.timelineStartSamples
       );
-      setDenoiseStatus(
-        `Created cleaned clip (original untouched) · Est. SNR gain +${res.snrImprovementDb.toFixed(1)} dB`
-      );
+      const snr = Number.isFinite(res.snrImprovementDb) ? res.snrImprovementDb!.toFixed(1) : '0.0';
+      setDenoiseStatus({
+        text: `Created cleaned clip in audio/renders (original untouched) · Est. SNR gain +${snr} dB`,
+        isError: false
+      });
     } catch (e) {
-      setDenoiseStatus(e instanceof Error ? e.message : 'Denoise failed.');
+      setDenoiseStatus({
+        text: e instanceof Error ? e.message : 'Denoise failed.',
+        isError: true
+      });
     } finally {
       setDenoiseBusy(false);
     }
   };
 
+  const sliderRowStyle: React.CSSProperties = {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    marginTop: 5,
+    fontSize: 11,
+    minWidth: 0
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         <strong style={{ color: track.color }}>{track.name}</strong>
         <select
+          aria-label="Vocal chain preset"
           className="vb-select"
           value=""
           onChange={(e) => {
             if (e.target.value) applyPreset(e.target.value);
           }}
-          style={{ flex: 1, minWidth: 140 }}
+          style={{ flex: '1 1 130px', minWidth: 120 }}
         >
           <option value="" disabled>
-            Load Vocal Chain Preset (18)...
+            Load Vocal Preset ({VOCAL_PRESETS.length})...
           </option>
           {VOCAL_PRESETS.map((p) => (
             <option key={p.id} value={p.id}>
@@ -209,7 +261,7 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
 
         <button
           className={`vb-btn ${fx.bypassAll ? 'vb-btn-primary' : ''}`}
-          onClick={() => updateFx({ ...fx, bypassAll: !fx.bypassAll })}
+          onClick={() => updateFx({ ...fx, bypassAll: !fx.bypassAll }, true)}
         >
           {fx.bypassAll ? 'Bypassed' : 'Active'}
         </button>
@@ -224,16 +276,25 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
         </button>
       </div>
 
-      {denoiseStatus && <div style={{ fontSize: 11, color: 'var(--vb-text-secondary)' }}>{denoiseStatus}</div>}
+      {denoiseStatus && (
+        <div
+          style={{
+            fontSize: 11,
+            color: denoiseStatus.isError ? 'var(--vb-danger)' : 'var(--vb-success)',
+            wordBreak: 'break-word'
+          }}
+        >
+          {denoiseStatus.text}
+        </div>
+      )}
 
       {/* EQ Magnitude Graph */}
       <canvas
         ref={eqCanvasRef}
-        width={420}
-        height={64}
         style={{
           width: '100%',
           height: 64,
+          display: 'block',
           borderRadius: 10,
           background: 'var(--vb-timeline-bg)',
           border: '1px solid var(--vb-border)'
@@ -241,18 +302,18 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
       />
 
       {/* Module Toggles & Quick Controls */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: 8 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 }}>
         {/* Gate */}
-        <div className="vb-glass-panel" style={{ padding: 8, borderRadius: 12 }}>
-          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+        <div className="vb-subcard">
+          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, gap: 4 }}>
             <span>Noise Gate</span>
             <input
               type="checkbox"
               checked={fx.gate.enabled}
-              onChange={(e) => updateFx({ ...fx, gate: { ...fx.gate, enabled: e.target.checked } })}
+              onChange={(e) => updateFx({ ...fx, gate: { ...fx.gate, enabled: e.target.checked } }, true)}
             />
           </label>
-          <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+          <label style={sliderRowStyle}>
             <span>Thresh: {fx.gate.thresholdDb} dB</span>
             <input
               type="range"
@@ -260,24 +321,26 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
               max={-12}
               step={1}
               value={fx.gate.thresholdDb}
+              onPointerDown={beginSliderEdit}
               onChange={(e) =>
-                updateFx({ ...fx, gate: { ...fx.gate, thresholdDb: Number(e.target.value) } })
+                updateFx({ ...fx, gate: { ...fx.gate, thresholdDb: Number(e.target.value) } }, false)
               }
+              style={{ width: '100%' }}
             />
           </label>
         </div>
 
         {/* EQ */}
-        <div className="vb-glass-panel" style={{ padding: 8, borderRadius: 12 }}>
-          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+        <div className="vb-subcard">
+          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, gap: 4 }}>
             <span>Parametric EQ</span>
             <input
               type="checkbox"
               checked={fx.eq.enabled}
-              onChange={(e) => updateFx({ ...fx, eq: { ...fx.eq, enabled: e.target.checked } })}
+              onChange={(e) => updateFx({ ...fx, eq: { ...fx.eq, enabled: e.target.checked } }, true)}
             />
           </label>
-          <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+          <label style={sliderRowStyle}>
             <span>HPF: {fx.eq.hpf.freqHz} Hz</span>
             <input
               type="range"
@@ -285,16 +348,18 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
               max={240}
               step={5}
               value={fx.eq.hpf.freqHz}
+              onPointerDown={beginSliderEdit}
               onChange={(e) =>
-                updateFx({
-                  ...fx,
-                  eq: { ...fx.eq, hpf: { ...fx.eq.hpf, freqHz: Number(e.target.value) } }
-                })
+                updateFx(
+                  { ...fx, eq: { ...fx.eq, hpf: { ...fx.eq.hpf, freqHz: Number(e.target.value) } } },
+                  false
+                )
               }
+              style={{ width: '100%' }}
             />
           </label>
           {complexity !== 'simple' && (
-            <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+            <label style={sliderRowStyle}>
               <span>Presence: {fx.eq.mid2.gainDb.toFixed(1)} dB</span>
               <input
                 type="range"
@@ -302,28 +367,30 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
                 max={12}
                 step={0.5}
                 value={fx.eq.mid2.gainDb}
+                onPointerDown={beginSliderEdit}
                 onChange={(e) =>
-                  updateFx({
-                    ...fx,
-                    eq: { ...fx.eq, mid2: { ...fx.eq.mid2, gainDb: Number(e.target.value) } }
-                  })
+                  updateFx(
+                    { ...fx, eq: { ...fx.eq, mid2: { ...fx.eq.mid2, gainDb: Number(e.target.value) } } },
+                    false
+                  )
                 }
+                style={{ width: '100%' }}
               />
             </label>
           )}
         </div>
 
         {/* De-Esser */}
-        <div className="vb-glass-panel" style={{ padding: 8, borderRadius: 12 }}>
-          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+        <div className="vb-subcard">
+          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, gap: 4 }}>
             <span>De-Esser</span>
             <input
               type="checkbox"
               checked={fx.deEsser.enabled}
-              onChange={(e) => updateFx({ ...fx, deEsser: { ...fx.deEsser, enabled: e.target.checked } })}
+              onChange={(e) => updateFx({ ...fx, deEsser: { ...fx.deEsser, enabled: e.target.checked } }, true)}
             />
           </label>
-          <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+          <label style={sliderRowStyle}>
             <span>Thresh: {fx.deEsser.thresholdDb} dB</span>
             <input
               type="range"
@@ -331,26 +398,28 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
               max={-6}
               step={1}
               value={fx.deEsser.thresholdDb}
+              onPointerDown={beginSliderEdit}
               onChange={(e) =>
-                updateFx({ ...fx, deEsser: { ...fx.deEsser, thresholdDb: Number(e.target.value) } })
+                updateFx({ ...fx, deEsser: { ...fx.deEsser, thresholdDb: Number(e.target.value) } }, false)
               }
+              style={{ width: '100%' }}
             />
           </label>
         </div>
 
         {/* Compressor */}
-        <div className="vb-glass-panel" style={{ padding: 8, borderRadius: 12 }}>
-          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
-            <span>Compressor {grDb > 0.2 ? `(-${grDb.toFixed(1)} dB)` : ''}</span>
+        <div className="vb-subcard">
+          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, gap: 4 }}>
+            <span>Comp {grDb > 0.2 ? `(-${grDb.toFixed(1)} dB)` : ''}</span>
             <input
               type="checkbox"
               checked={fx.compressor.enabled}
               onChange={(e) =>
-                updateFx({ ...fx, compressor: { ...fx.compressor, enabled: e.target.checked } })
+                updateFx({ ...fx, compressor: { ...fx.compressor, enabled: e.target.checked } }, true)
               }
             />
           </label>
-          <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+          <label style={sliderRowStyle}>
             <span>Thresh: {fx.compressor.thresholdDb} dB</span>
             <input
               type="range"
@@ -358,16 +427,18 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
               max={0}
               step={1}
               value={fx.compressor.thresholdDb}
+              onPointerDown={beginSliderEdit}
               onChange={(e) =>
-                updateFx({
-                  ...fx,
-                  compressor: { ...fx.compressor, thresholdDb: Number(e.target.value) }
-                })
+                updateFx(
+                  { ...fx, compressor: { ...fx.compressor, thresholdDb: Number(e.target.value) } },
+                  false
+                )
               }
+              style={{ width: '100%' }}
             />
           </label>
           {complexity !== 'simple' && (
-            <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+            <label style={sliderRowStyle}>
               <span>Ratio: {fx.compressor.ratio.toFixed(1)}:1</span>
               <input
                 type="range"
@@ -375,27 +446,29 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
                 max={12}
                 step={0.2}
                 value={fx.compressor.ratio}
+                onPointerDown={beginSliderEdit}
                 onChange={(e) =>
-                  updateFx({ ...fx, compressor: { ...fx.compressor, ratio: Number(e.target.value) } })
+                  updateFx({ ...fx, compressor: { ...fx.compressor, ratio: Number(e.target.value) } }, false)
                 }
+                style={{ width: '100%' }}
               />
             </label>
           )}
         </div>
 
         {/* Saturation */}
-        <div className="vb-glass-panel" style={{ padding: 8, borderRadius: 12 }}>
-          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
-            <span>Warm Saturation</span>
+        <div className="vb-subcard">
+          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, gap: 4 }}>
+            <span>Saturation</span>
             <input
               type="checkbox"
               checked={fx.saturation.enabled}
               onChange={(e) =>
-                updateFx({ ...fx, saturation: { ...fx.saturation, enabled: e.target.checked } })
+                updateFx({ ...fx, saturation: { ...fx.saturation, enabled: e.target.checked } }, true)
               }
             />
           </label>
-          <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+          <label style={sliderRowStyle}>
             <span>Drive: {fx.saturation.driveDb.toFixed(1)} dB</span>
             <input
               type="range"
@@ -403,24 +476,26 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
               max={18}
               step={0.5}
               value={fx.saturation.driveDb}
+              onPointerDown={beginSliderEdit}
               onChange={(e) =>
-                updateFx({ ...fx, saturation: { ...fx.saturation, driveDb: Number(e.target.value) } })
+                updateFx({ ...fx, saturation: { ...fx.saturation, driveDb: Number(e.target.value) } }, false)
               }
+              style={{ width: '100%' }}
             />
           </label>
         </div>
 
         {/* Delay */}
-        <div className="vb-glass-panel" style={{ padding: 8, borderRadius: 12 }}>
-          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+        <div className="vb-subcard">
+          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, gap: 4 }}>
             <span>Stereo Delay</span>
             <input
               type="checkbox"
               checked={fx.delay.enabled}
-              onChange={(e) => updateFx({ ...fx, delay: { ...fx.delay, enabled: e.target.checked } })}
+              onChange={(e) => updateFx({ ...fx, delay: { ...fx.delay, enabled: e.target.checked } }, true)}
             />
           </label>
-          <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+          <label style={sliderRowStyle}>
             <span>Mix: {Math.round(fx.delay.wetDryMix * 100)}%</span>
             <input
               type="range"
@@ -428,24 +503,26 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
               max={0.8}
               step={0.02}
               value={fx.delay.wetDryMix}
+              onPointerDown={beginSliderEdit}
               onChange={(e) =>
-                updateFx({ ...fx, delay: { ...fx.delay, wetDryMix: Number(e.target.value) } })
+                updateFx({ ...fx, delay: { ...fx.delay, wetDryMix: Number(e.target.value) } }, false)
               }
+              style={{ width: '100%' }}
             />
           </label>
         </div>
 
         {/* Reverb */}
-        <div className="vb-glass-panel" style={{ padding: 8, borderRadius: 12 }}>
-          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+        <div className="vb-subcard">
+          <label style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, gap: 4 }}>
             <span>Studio Reverb</span>
             <input
               type="checkbox"
               checked={fx.reverb.enabled}
-              onChange={(e) => updateFx({ ...fx, reverb: { ...fx.reverb, enabled: e.target.checked } })}
+              onChange={(e) => updateFx({ ...fx, reverb: { ...fx.reverb, enabled: e.target.checked } }, true)}
             />
           </label>
-          <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+          <label style={sliderRowStyle}>
             <span>Mix: {Math.round(fx.reverb.wetDryMix * 100)}%</span>
             <input
               type="range"
@@ -453,13 +530,15 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
               max={0.85}
               step={0.02}
               value={fx.reverb.wetDryMix}
+              onPointerDown={beginSliderEdit}
               onChange={(e) =>
-                updateFx({ ...fx, reverb: { ...fx.reverb, wetDryMix: Number(e.target.value) } })
+                updateFx({ ...fx, reverb: { ...fx.reverb, wetDryMix: Number(e.target.value) } }, false)
               }
+              style={{ width: '100%' }}
             />
           </label>
           {complexity === 'advanced' && (
-            <label style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11 }}>
+            <label style={sliderRowStyle}>
               <span>Size: {Math.round(fx.reverb.roomSize * 100)}%</span>
               <input
                 type="range"
@@ -467,9 +546,11 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
                 max={0.95}
                 step={0.02}
                 value={fx.reverb.roomSize}
+                onPointerDown={beginSliderEdit}
                 onChange={(e) =>
-                  updateFx({ ...fx, reverb: { ...fx.reverb, roomSize: Number(e.target.value) } })
+                  updateFx({ ...fx, reverb: { ...fx.reverb, roomSize: Number(e.target.value) } }, false)
                 }
+                style={{ width: '100%' }}
               />
             </label>
           )}
@@ -477,7 +558,7 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
       </div>
 
       {complexity === 'advanced' && (
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11 }}>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11, alignItems: 'center' }}>
           {(['lowShelf', 'mid1', 'highShelf'] as const).map((bKey) => {
             const band: EqBandParams = fx.eq[bKey];
             return (
@@ -489,18 +570,19 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity }) => {
                   max={12}
                   step={0.5}
                   value={band.gainDb}
+                  onPointerDown={beginSliderEdit}
                   onChange={(e) =>
-                    updateFx({
-                      ...fx,
-                      eq: { ...fx.eq, [bKey]: { ...band, gainDb: Number(e.target.value) } }
-                    })
+                    updateFx(
+                      { ...fx, eq: { ...fx.eq, [bKey]: { ...band, gainDb: Number(e.target.value) } } },
+                      false
+                    )
                   }
                 />
               </label>
             );
           })}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--vb-text-muted)' }}>
-            <Wand2 size={12} /> All DSP processes in 32-bit float real-time without altering originals.
+            <Wand2 size={12} /> Real-time 32-bit float DSP — original recordings untouched.
           </span>
         </div>
       )}

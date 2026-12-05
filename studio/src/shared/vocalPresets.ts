@@ -231,6 +231,7 @@ export const VOCAL_PRESETS: VocalPreset[] = [
     fx.reverb = { enabled: true, roomSize: 0.85, damping: 0.45, preDelayMs: 38, lowCutHz: 170, width: 1.0, wetDryMix: 0.36 };
   }),
   makePreset('intimate', 'Intimate Vocal', 'Character', 'Close-mic warmth, whisper-friendly gate, silky presence.', (fx) => {
+    fx.gate = { enabled: true, thresholdDb: -56, attackMs: 4, holdMs: 80, releaseMs: 180, rangeDb: -22 };
     fx.eq = {
       enabled: true,
       hpf: { enabled: true, freqHz: 75, gainDb: 0, q: 0.707 },

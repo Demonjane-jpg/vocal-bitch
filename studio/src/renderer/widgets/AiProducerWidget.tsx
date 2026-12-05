@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { Bot, CheckCircle2, Play, Send, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Bot, CheckCircle2, FilePlus2, Play, Send, Trash2 } from 'lucide-react';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import type { WidgetTypeId } from '../../shared/workspaceTypes';
+import { MASTERING_PRESETS } from '../../shared/projectTypes';
 import { VOCAL_PRESETS } from '../../shared/vocalPresets';
 import { projectStore } from '../stores/projectStore';
 import { workspaceStore } from '../stores/workspaceStore';
@@ -30,58 +31,129 @@ interface ProducerTurn {
   lyrics_draft?: string | null;
 }
 
-export const AiProducerWidget: React.FC<WidgetProps> = () => {
+export const AiProducerWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
   const [turns, setTurns] = useState<ProducerTurn[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
-  const [appliedNote, setAppliedNote] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [appliedNote, setAppliedNote] = useState<{ text: string; isError: boolean } | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
+  // Hydrate persistent producer history on mount
+  useEffect(() => {
+    let cancelled = false;
+    window.vbApi
+      ?.aiRequest('GET', '/producer/history')
+      .then((res) => {
+        if (cancelled) return;
+        const data = res as { history?: ProducerTurn[] };
+        if (Array.isArray(data?.history)) {
+          setTurns(data.history);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [turns]);
+
+  const activeTrack =
+    (linkedTrackId != null ? projSnap.project.tracks.find((t) => t.id === linkedTrackId) : undefined) ??
+    projSnap.project.tracks.find((t) => t.id === projSnap.selectedTrackId) ??
+    projSnap.project.tracks[0];
+
+  const insertLyricsDraft = (draft: string) => {
+    const rawLines = draft
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (rawLines.length === 0) return;
+    const base = projSnap.project.lyrics;
+    const tag = Date.now().toString(36);
+    const newSec = {
+      id: `sec_ai_${tag}`,
+      type: 'custom' as const,
+      title: 'AI Producer Draft',
+      lines: rawLines.map((text, idx) => ({ id: `ln_ai_${tag}_${idx}`, text }))
+    };
+    projectStore.updateLyrics({ ...base, sections: [...base.sections, newSec] }, true);
+    setAppliedNote({ text: `Inserted ${rawLines.length} lines into Lyrics Widget.`, isError: false });
+    workspaceStore.openOrFocusWidget('lyrics');
+  };
+
   const executeAction = async (act: ProducerAction) => {
+    if (actionBusy) return;
     setAppliedNote(null);
-    const trackId = projSnap.selectedTrackId ?? projSnap.project.tracks[0]?.id ?? 1;
 
     if (act.type === 'apply_vocal_preset' && act.presetId) {
-      const preset = VOCAL_PRESETS.find((p) => p.id === act.presetId);
-      if (preset) {
-        projectStore.updateTrackEffects(trackId, JSON.parse(JSON.stringify(preset.effects)), true);
-        setAppliedNote(`Applied '${preset.name}' to track #${trackId}.`);
+      if (!activeTrack) {
+        setAppliedNote({ text: 'Add or select a track first before applying a vocal preset.', isError: true });
+        return;
       }
+      const preset = VOCAL_PRESETS.find((p) => p.id === act.presetId);
+      if (!preset) {
+        setAppliedNote({ text: `Unknown vocal preset '${act.presetId}'.`, isError: true });
+        return;
+      }
+      projectStore.updateTrackEffects(activeTrack.id, JSON.parse(JSON.stringify(preset.effects)), true);
+      setAppliedNote({ text: `Applied '${preset.name}' to '${activeTrack.name}'.`, isError: false });
     } else if (act.type === 'apply_mastering_preset' && act.presetId) {
+      const mp = MASTERING_PRESETS.find((p) => p.id === act.presetId);
+      if (!mp) {
+        setAppliedNote({ text: `Unknown mastering preset '${act.presetId}'.`, isError: true });
+        return;
+      }
       projectStore.applyMasteringPreset(act.presetId);
-      setAppliedNote(`Applied mastering preset '${act.presetId}'.`);
+      setAppliedNote({ text: `Applied mastering preset '${mp.name}'.`, isError: false });
     } else if (act.type === 'set_tempo_and_key') {
-      projectStore.setTransportSettings({
-        tempoBpm: act.tempoBpm ?? projSnap.project.tempoBpm,
-        musicalKey: act.musicalKey ?? projSnap.project.musicalKey
-      });
-      setAppliedNote(`Updated song to ${act.tempoBpm} BPM · ${act.musicalKey}.`);
+      const nextBpm =
+        act.tempoBpm != null && Number.isFinite(act.tempoBpm)
+          ? Math.max(20, Math.min(999, act.tempoBpm))
+          : projSnap.project.tempoBpm;
+      const nextKey = act.musicalKey?.trim() ? act.musicalKey.trim() : projSnap.project.musicalKey;
+      projectStore.setTransportSettings({ tempoBpm: nextBpm, musicalKey: nextKey }, true);
+      setAppliedNote({ text: `Updated song to ${nextBpm} BPM · ${nextKey}.`, isError: false });
     } else if (act.type === 'add_track') {
-      const newId = projectStore.addTrack(act.name || 'New Layer', act.role || 'harmony');
-      setAppliedNote(`Created track '${act.name}' (#${newId}).`);
+      const trackName = act.name?.trim() || 'New Layer';
+      const newId = projectStore.addTrack(trackName, act.role || 'harmony');
+      setAppliedNote({ text: `Created track '${trackName}' (#${newId}).`, isError: false });
     } else if (act.type === 'open_widget' && act.widgetType) {
       workspaceStore.openOrFocusWidget(act.widgetType);
-      setAppliedNote(`Focused '${act.widgetType}'.`);
+      setAppliedNote({ text: `Focused '${act.widgetType}'.`, isError: false });
     } else if (act.type === 'analyze_mix') {
       workspaceStore.openOrFocusWidget('song_analyzer');
       if (window.vbApi) {
+        setActionBusy(true);
         try {
           const diag = (await window.vbApi.engineCall('audio.measureMixLoudness')) as {
-            integratedLufs: number;
-            warnings: string[];
+            integratedLufs?: number;
+            warnings?: string[];
           };
-          setAppliedNote(`Mix Loudness: ${diag.integratedLufs.toFixed(1)} LUFS · ${diag.warnings.length} warnings.`);
+          const lufs = Number.isFinite(diag?.integratedLufs) ? diag.integratedLufs!.toFixed(1) : 'n/a';
+          const warnCount = Array.isArray(diag?.warnings) ? diag.warnings.length : 0;
+          setAppliedNote({ text: `Mix Loudness: ${lufs} LUFS · ${warnCount} warning(s).`, isError: false });
         } catch (e) {
-          setAppliedNote(e instanceof Error ? e.message : 'Load audio first to measure mix.');
+          setAppliedNote({
+            text: e instanceof Error ? e.message : 'Load audio first to measure mix.',
+            isError: true
+          });
+        } finally {
+          setActionBusy(false);
         }
       }
     }
   };
 
   const sendMessage = async () => {
-    if (!window.vbApi || !input.trim()) return;
+    if (!window.vbApi || busy || !input.trim()) return;
     const msg = input.trim();
     setInput('');
     setBusy(true);
@@ -93,17 +165,17 @@ export const AiProducerWidget: React.FC<WidgetProps> = () => {
         project_context: {
           tempoBpm: projSnap.project.tempoBpm,
           musicalKey: projSnap.project.musicalKey,
-          selectedTrackId: projSnap.selectedTrackId,
+          selectedTrackId: activeTrack?.id ?? null,
           tracks: projSnap.project.tracks.map((t) => ({ id: t.id, name: t.name, role: t.role }))
         }
-      })) as { reply: string; actions: ProducerAction[]; lyrics_draft?: string | null };
+      })) as { reply: string; actions?: ProducerAction[]; lyrics_draft?: string | null };
 
       setTurns((prev) => [
         ...prev,
         {
           role: 'assistant',
-          content: res.reply,
-          actions: res.actions,
+          content: res.reply || 'Done.',
+          actions: Array.isArray(res.actions) ? res.actions : [],
           lyrics_draft: res.lyrics_draft
         }
       ]);
@@ -127,21 +199,24 @@ export const AiProducerWidget: React.FC<WidgetProps> = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: '100%', fontSize: 12 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
-          <Bot size={14} style={{ color: 'var(--vb-accent-primary)' }} /> Conversational AI Producer
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+        <span style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+          <Bot size={14} style={{ color: 'var(--vb-accent-primary)', flexShrink: 0 }} />
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            AI Producer {activeTrack ? `(${activeTrack.name})` : ''}
+          </span>
         </span>
-        <button className="vb-btn" onClick={() => void clearChat()} title="Clear producer history">
+        <button className="vb-btn" disabled={busy} onClick={() => void clearChat()} title="Clear producer history">
           <Trash2 size={12} /> Clear
         </button>
       </div>
 
-      <div className="vb-scroll" style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div ref={scrollRef} className="vb-scroll" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
         {turns.length === 0 && (
           <div style={{ fontSize: 11.5, color: 'var(--vb-text-secondary)', padding: 6 }}>
             Ask me to configure your session, suggest vocal chains, fix mix hum, or brainstorm lyrics:
             <div style={{ marginTop: 4, fontStyle: 'italic' }}>
-              "Set 128 BPM A minor, pop vocals, streaming master, and add harmonies"
+              &ldquo;Set 128 BPM A minor, pop vocals, streaming master, and add harmonies&rdquo;
             </div>
           </div>
         )}
@@ -162,20 +237,31 @@ export const AiProducerWidget: React.FC<WidgetProps> = () => {
             <div style={{ fontWeight: 700, fontSize: 10.5, color: 'var(--vb-accent-primary)' }}>
               {turn.role === 'user' ? 'You' : 'AI Producer'}
             </div>
-            <div>{turn.content}</div>
+            <div className="vb-selectable" style={{ wordBreak: 'break-word' }}>{turn.content}</div>
             {turn.lyrics_draft && (
-              <pre
-                style={{
-                  margin: 0,
-                  padding: 6,
-                  borderRadius: 8,
-                  background: 'var(--vb-timeline-bg)',
-                  fontSize: 11,
-                  whiteSpace: 'pre-wrap'
-                }}
-              >
-                {turn.lyrics_draft}
-              </pre>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <pre
+                  className="vb-selectable"
+                  style={{
+                    margin: 0,
+                    padding: 6,
+                    borderRadius: 8,
+                    background: 'var(--vb-timeline-bg)',
+                    fontSize: 11,
+                    whiteSpace: 'pre-wrap',
+                    fontFamily: 'inherit'
+                  }}
+                >
+                  {turn.lyrics_draft}
+                </pre>
+                <button
+                  className="vb-btn"
+                  style={{ alignSelf: 'flex-start', fontSize: 10.5, padding: '2px 8px' }}
+                  onClick={() => insertLyricsDraft(turn.lyrics_draft!)}
+                >
+                  <FilePlus2 size={11} /> Insert into Lyrics
+                </button>
+              </div>
             )}
             {turn.actions && turn.actions.length > 0 && (
               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
@@ -183,6 +269,7 @@ export const AiProducerWidget: React.FC<WidgetProps> = () => {
                   <button
                     key={aIdx}
                     className="vb-btn vb-btn-primary"
+                    disabled={actionBusy}
                     style={{ fontSize: 11, padding: '3px 7px' }}
                     onClick={() => void executeAction(act)}
                   >
@@ -196,8 +283,16 @@ export const AiProducerWidget: React.FC<WidgetProps> = () => {
       </div>
 
       {appliedNote && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: 'var(--vb-success)' }}>
-          <CheckCircle2 size={13} /> {appliedNote}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 5,
+            fontSize: 11.5,
+            color: appliedNote.isError ? 'var(--vb-danger)' : 'var(--vb-success)'
+          }}
+        >
+          <CheckCircle2 size={13} style={{ flexShrink: 0 }} /> <span>{appliedNote.text}</span>
         </div>
       )}
 
@@ -208,12 +303,15 @@ export const AiProducerWidget: React.FC<WidgetProps> = () => {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') void sendMessage();
+            if (e.key === 'Enter' && !busy && input.trim()) {
+              e.preventDefault();
+              void sendMessage();
+            }
           }}
           style={{ flex: 1 }}
         />
         <button className="vb-btn vb-btn-primary" disabled={busy || !input.trim()} onClick={() => void sendMessage()}>
-          <Send size={13} /> Ask
+          <Send size={13} /> {busy ? '...' : 'Ask'}
         </button>
       </div>
     </div>

@@ -24,15 +24,18 @@ std::vector<int> PracticeTuner::intervalsForPattern(const std::string& pattern) 
 }
 
 AudioBuffer PracticeTuner::generateWarmupScale(const WarmupConfig& cfg) {
-    const uint32_t sr = cfg.sampleRate > 0 ? cfg.sampleRate : 48000;
-    const double bpm = std::clamp(cfg.tempoBpm, 40.0, 220.0);
+    const uint32_t sr = clampSampleRate(cfg.sampleRate);
+    // Reject NaN/Inf tempoBpm before casting to size_t (prevents UB/OOM).
+    const double bpm = clampFiniteD(cfg.tempoBpm, 40.0, 220.0, 100.0);
+    const int safeRoot = std::clamp(cfg.rootMidi, 24, 96);
     const std::vector<int> intervals = intervalsForPattern(cfg.pattern);
 
     const double secPerBeat = 60.0 / bpm;
-    const size_t stepFrames = std::max<size_t>(sr / 4, static_cast<size_t>(secPerBeat * static_cast<double>(sr)));
-    const size_t gapFrames = std::min<size_t>(stepFrames / 8, static_cast<size_t>(0.025 * static_cast<double>(sr)));
+    const size_t stepFrames = std::max<size_t>(sr / 4u, static_cast<size_t>(std::llround(secPerBeat * static_cast<double>(sr))));
+    const size_t gapFrames = std::min<size_t>(stepFrames / 8u, static_cast<size_t>(0.025 * static_cast<double>(sr)));
     const size_t activeFrames = stepFrames - gapFrames;
-    const size_t rampFrames = std::min<size_t>(activeFrames / 4, static_cast<size_t>(0.015 * static_cast<double>(sr)));
+    const size_t rampFrames = std::max<size_t>(1u, std::min<size_t>(activeFrames / 4u, static_cast<size_t>(0.015 * static_cast<double>(sr))));
+    const double nyquistGuard = 0.48 * static_cast<double>(sr);
 
     AudioBuffer out;
     out.sampleRate = sr;
@@ -41,8 +44,10 @@ AudioBuffer PracticeTuner::generateWarmupScale(const WarmupConfig& cfg) {
     out.samples.assign(out.frameCount * 2, 0.0f);
 
     for (size_t idx = 0; idx < intervals.size(); ++idx) {
-        const float midi = static_cast<float>(std::clamp(cfg.rootMidi + intervals[idx], 36, 96));
-        const float freqHz = PitchDetector::midiToFreq(midi);
+        const float midi = static_cast<float>(std::clamp(safeRoot + intervals[idx], 36, 96));
+        const double freqHz = static_cast<double>(PitchDetector::midiToFreq(midi));
+        const bool hasH2 = (2.0 * freqHz) < nyquistGuard;
+        const bool hasH3 = (3.0 * freqHz) < nyquistGuard;
         const size_t base = idx * stepFrames;
 
         for (size_t i = 0; i < activeFrames; ++i) {
@@ -55,12 +60,11 @@ AudioBuffer PracticeTuner::generateWarmupScale(const WarmupConfig& cfg) {
             }
 
             const double t = static_cast<double>(i) / static_cast<double>(sr);
-            // Warm electric-piano / vocal guide harmonic balance
-            const float sig = env * (
-                0.34f * std::sin(2.0f * kPi * freqHz * static_cast<float>(t)) +
-                0.10f * std::sin(4.0f * kPi * freqHz * static_cast<float>(t)) +
-                0.04f * std::sin(6.0f * kPi * freqHz * static_cast<float>(t))
-            );
+            const double ph = 2.0 * kPiD * freqHz * t;
+            double s = 0.34 * std::sin(ph);
+            if (hasH2) s += 0.10 * std::sin(2.0 * ph);
+            if (hasH3) s += 0.04 * std::sin(3.0 * ph);
+            const float sig = sanitizeSample(env * static_cast<float>(s));
             const size_t frame = base + i;
             out.samples[frame * 2 + 0] = sig;
             out.samples[frame * 2 + 1] = sig;

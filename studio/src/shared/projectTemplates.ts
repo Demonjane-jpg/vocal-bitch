@@ -20,8 +20,8 @@ export interface ProjectTemplate {
 }
 
 function getVocalFx(id: string) {
-  const found = VOCAL_PRESETS.find((p) => p.id === id);
-  return found ? JSON.parse(JSON.stringify(found.effects)) : VOCAL_PRESETS[0].effects;
+  const found = VOCAL_PRESETS.find((p) => p.id === id) ?? VOCAL_PRESETS[0];
+  return JSON.parse(JSON.stringify(found.effects));
 }
 
 function getMasterPreset(id: string): MasteringParams {

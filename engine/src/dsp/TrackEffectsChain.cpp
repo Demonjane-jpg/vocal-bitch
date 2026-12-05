@@ -2,7 +2,7 @@
 
 namespace vb {
 
-void TrackEffectsChain::prepare(uint32_t sampleRate) noexcept {
+void TrackEffectsChain::prepare(uint32_t sampleRate) {
     gate_.prepare(sampleRate);
     eq_.prepare(sampleRate);
     deEsser_.prepare(sampleRate);
@@ -23,7 +23,11 @@ void TrackEffectsChain::reset() noexcept {
 }
 
 void TrackEffectsChain::setParams(const TrackEffectsParams& params) noexcept {
+    const bool unBypassed = params_.bypassAll && !params.bypassAll;
     params_ = params;
+    if (unBypassed) {
+        reset();
+    }
     gate_.setParams(params_.gate);
     eq_.setParams(params_.eq);
     deEsser_.setParams(params_.deEsser);

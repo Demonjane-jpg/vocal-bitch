@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vb/dsp/BiquadFilter.h"
+#include <cstddef>
 #include <cstdint>
 
 namespace vb {

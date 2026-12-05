@@ -5,6 +5,7 @@
 #include "vb/dsp/ParametricEQ.h"
 #include "vb/io/AudioBuffer.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -47,11 +48,15 @@ struct MasteringParams {
 
 /**
  * Allocation-free ITU-R BS.1770-4 K-weighted loudness meter providing real-time
- * Momentary (400 ms) and Short-Term (3000 ms) LUFS readings.
+ * Momentary (400 ms = 40 x 10 ms buckets) and Short-Term (3000 ms = 300 x 10 ms buckets) LUFS readings.
+ * Uses direct bucket summation to guarantee zero cumulative floating-point drift.
  */
 class KWeightedLoudnessMeter {
 public:
-    void prepare(uint32_t sampleRate) noexcept;
+    static constexpr size_t kShortTermBuckets = 300; // 3.0 s @ 10 ms/bucket
+    static constexpr size_t kMomentaryBuckets = 40;  // 0.4 s @ 10 ms/bucket
+
+    void prepare(uint32_t sampleRate);
     void reset() noexcept;
     void processBlock(
         const float* interleavedStereo,
@@ -65,27 +70,31 @@ private:
     BiquadFilter kShelf_;
     BiquadFilter kHighPass_;
 
-    std::vector<float> powerRing_;
-    size_t ringSize_ = 0;      // 3.0 seconds
-    size_t momentaryLen_ = 0;  // 0.4 seconds
-    size_t writeIdx_ = 0;
-    size_t filledCount_ = 0;
-    double shortTermSum_ = 0.0;
-    double momentarySum_ = 0.0;
+    size_t samplesPerBucket_ = 480; // 10 ms
+    std::array<double, kShortTermBuckets> bucketEnergy_{};
+    std::array<size_t, kShortTermBuckets> bucketCount_{};
+    size_t bucketWriteIdx_ = 0;
+    size_t filledBuckets_ = 0;
+    double currentEnergy_ = 0.0;
+    size_t currentCount_ = 0;
 };
 
 /**
- * Full mastering chain (EQ -> 3-Band Multiband Comp -> M/S Stereo Imager w/ Mono Bass ->
- * Lookahead True-Peak Limiter -> ITU-R BS.1770-4 K-weighted LUFS meter).
- * Zero heap allocations inside processBlock().
+ * Full mastering chain (EQ -> 3-Band LR4 Multiband Comp -> M/S Stereo Imager w/ LR4 Mono Bass ->
+ * Sliding-Window Lookahead True-Peak Limiter -> ITU-R BS.1770-4 K-weighted LUFS meter).
+ * Zero heap allocations inside processBlock(). Handles arbitrary frameCount via internal chunking.
  */
 class MasteringChain {
 public:
     static constexpr size_t kMaxScratchFrames = 8192;
 
-    void prepare(uint32_t sampleRate) noexcept;
+    void prepare(uint32_t sampleRate);
     void reset() noexcept;
     void setParams(const MasteringParams& params) noexcept;
+
+    size_t latencySamples() const noexcept {
+        return (!params_.bypassAll && params_.limiter.enabled) ? limRingLen_ : 0;
+    }
 
     void processBlock(
         float* interleavedStereo,
@@ -98,7 +107,7 @@ public:
 
     /**
      * Offline helper to measure Integrated LUFS (gated -70 / -10 LU), max Short-Term LUFS,
-     * 4x oversampled True Peak (dBTP), and Crest Factor (dB) over an AudioBuffer.
+     * 4x Catmull-Rom oversampled True Peak (dBTP), and Crest Factor (dB) over an AudioBuffer.
      */
     static void analyzeBufferLoudness(
         const AudioBuffer& buf,
@@ -109,33 +118,39 @@ public:
     );
 
 private:
+    void resetLimiterState() noexcept;
+
     uint32_t sampleRate_ = 48000;
     MasteringParams params_{};
+    float configuredBassHz_ = 120.0f;
+    bool prevMonoBassActive_ = false;
 
     ParametricEQ masterEq_;
 
-    // 3-band Linkwitz-Riley 4th-order crossover (2x cascaded Butterworth per split)
+    // 3-band Linkwitz-Riley 4th-order crossover (2x cascaded Butterworth per split + phase-aligning allpass on low)
     BiquadFilter lpLow1_, lpLow2_, hpLow1_, hpLow2_;
+    BiquadFilter apLowHigh_; // 2nd-order Butterworth allpass at 3200 Hz to phase-align low band with mid+high
     BiquadFilter lpHigh1_, lpHigh2_, hpHigh1_, hpHigh2_;
     Compressor compLow_, compMid_, compHigh_;
     std::vector<float> bandLowBuf_;
     std::vector<float> bandMidBuf_;
     std::vector<float> bandHighBuf_;
 
-    // Stereo Imager mono-bass split
-    BiquadFilter bassLp1_, bassLp2_;
+    // Stereo Imager LR4 high-pass for side channel (mono bass below monoBassHz)
+    BiquadFilter bassHp1_, bassHp2_;
 
-    // Lookahead True-Peak Limiter (2 ms lookahead ring)
+    // Lookahead True-Peak Limiter (2 ms lookahead ring with sliding-window minimum target gain)
     std::vector<float> limDelayL_;
     std::vector<float> limDelayR_;
     std::vector<float> limGainRing_;
     size_t limRingLen_ = 0;
     size_t limDelayIdx_ = 0;
     float limEnvGain_ = 1.0f;
-    float prevLimL_ = 0.0f;
-    float prevLimR_ = 0.0f;
-    float prevTpL_ = 0.0f;
-    float prevTpR_ = 0.0f;
+    // 4-sample history for Catmull-Rom 4x oversampled true-peak detection
+    float limHistL_[3]{0.0f, 0.0f, 0.0f};
+    float limHistR_[3]{0.0f, 0.0f, 0.0f};
+    float tpHistL_[3]{0.0f, 0.0f, 0.0f};
+    float tpHistR_[3]{0.0f, 0.0f, 0.0f};
 
     KWeightedLoudnessMeter lufsMeter_;
 };

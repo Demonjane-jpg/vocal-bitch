@@ -39,13 +39,19 @@ struct RenderBlockStats {
 /**
  * Pure block-based DSP renderer shared identically by the real-time audio callback
  * and the offline WAV bounce engine.
- * Pre-allocates all scratch and per-track DSP chains to avoid RT heap allocations.
+ * All scratch buffers and per-track DSP chains are pre-allocated off the real-time
+ * thread via constructor / prepare(); renderBlock() performs ZERO heap allocations.
  */
 class TimelineRenderer {
 public:
-    TimelineRenderer();
+    explicit TimelineRenderer(uint32_t sampleRate = 48000);
 
     static constexpr size_t kMaxBlockFrames = 8192;
+
+    // Control-thread / offline setup only (may allocate). Never call from RT thread.
+    void prepare(uint32_t sampleRate);
+    uint32_t preparedSampleRate() const noexcept { return preparedSampleRate_; }
+    size_t masteringLatencySamples() const noexcept { return masteringChain_.latencySamples(); }
 
     void renderBlock(
         const EngineSnapshot& snapshot,
@@ -63,12 +69,31 @@ private:
     struct TrackChainSlot {
         uint64_t trackId = 0;
         bool inUse = false;
+        bool wasAudible = false;
         TrackEffectsChain chain;
     };
 
-    TrackEffectsChain* acquireTrackChain(uint64_t trackId) noexcept;
+    void renderSingleChunk(
+        const EngineSnapshot& snapshot,
+        int64_t playheadSamples,
+        float* outInterleavedStereo,
+        size_t nFrames,
+        RenderBlockStats& statsOut,
+        MetronomeState& metroState,
+        bool includeMetronome
+    ) noexcept;
+
+    void releaseOrphanedTrackChains(const EngineSnapshot& snapshot) noexcept;
+    TrackChainSlot* acquireTrackSlot(uint64_t trackId) noexcept;
+    TrackChainSlot* findTrackSlot(uint64_t trackId) noexcept;
 
     uint32_t preparedSampleRate_ = 48000;
+    uint64_t lastSnapshotVersion_ = 0;
+    bool auxReverbActive_ = false;
+    bool auxDelayActive_ = false;
+    size_t auxReverbQuietFrames_ = 0;
+    size_t auxDelayQuietFrames_ = 0;
+
     std::vector<double> accumL_;
     std::vector<double> accumR_;
     std::vector<float> trackBuf_;

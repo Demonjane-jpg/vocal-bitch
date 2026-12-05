@@ -5,12 +5,12 @@ import { projectStore } from '../stores/projectStore';
 import { telemetryStore } from '../stores/telemetryStore';
 
 function linToDb(lin: number): string {
-  if (lin <= 1e-5) return '-inf';
+  if (!Number.isFinite(lin) || lin <= 1e-5) return '-inf';
   return `${(20 * Math.log10(lin)).toFixed(1)} dB`;
 }
 
 function linToPct(lin: number): number {
-  if (lin <= 1e-5) return 0;
+  if (!Number.isFinite(lin) || lin <= 1e-5) return 0;
   return Math.max(0, Math.min(100, ((20 * Math.log10(lin) + 60) / 60) * 100));
 }
 
@@ -27,26 +27,31 @@ export const MasterWidget: React.FC<WidgetProps> = () => {
     });
   }, []);
 
-  const pctL = linToPct(telemetry.masterPeakL);
-  const pctR = linToPct(telemetry.masterPeakR);
-  const masterDb = projSnap.project.masterVolumeDb;
+  const peakL = Number.isFinite(telemetry.masterPeakL) ? telemetry.masterPeakL : 0;
+  const peakR = Number.isFinite(telemetry.masterPeakR) ? telemetry.masterPeakR : 0;
+  const pctL = linToPct(peakL);
+  const pctR = linToPct(peakR);
+  const masterDb = Number.isFinite(projSnap.project.masterVolumeDb)
+    ? projSnap.project.masterVolumeDb
+    : 0;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, justifyContent: 'center', height: '100%' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, margin: 'auto 0', minWidth: 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
         <span style={{ fontSize: 12, fontWeight: 700 }}>Master Bus</span>
         <button
           className="vb-btn"
           style={{
             padding: '2px 8px',
             fontSize: 11,
+            fontVariantNumeric: 'tabular-nums',
             background: clipLatched ? 'var(--vb-danger)' : undefined,
             color: clipLatched ? '#fff' : undefined
           }}
           onClick={() => setClipLatched(false)}
           title="Click to clear clip indicator"
         >
-          {clipLatched ? 'CLIP' : linToDb(Math.max(telemetry.masterPeakL, telemetry.masterPeakR))}
+          {clipLatched ? 'CLIP' : linToDb(Math.max(peakL, peakR))}
         </button>
       </div>
 
@@ -63,6 +68,7 @@ export const MasterWidget: React.FC<WidgetProps> = () => {
             <div
               style={{
                 flex: 1,
+                minWidth: 0,
                 height: 11,
                 borderRadius: 999,
                 background: 'var(--vb-timeline-bg)',
@@ -88,20 +94,29 @@ export const MasterWidget: React.FC<WidgetProps> = () => {
         ))}
       </div>
 
-      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-        <span style={{ fontWeight: 600 }}>Output:</span>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, minWidth: 0 }}>
+        <span style={{ fontWeight: 600, flexShrink: 0 }}>Output:</span>
         <input
           type="range"
           min={-60}
           max={6}
           step={0.5}
           value={masterDb}
+          onPointerDown={() => projectStore.pushUndoCheckpoint()}
           onChange={(e) =>
             projectStore.setTransportSettings({ masterVolumeDb: Number(e.target.value) })
           }
-          style={{ flex: 1 }}
+          style={{ flex: 1, minWidth: 0 }}
         />
-        <span style={{ fontFamily: 'Consolas, monospace', width: 52, textAlign: 'right' }}>
+        <span
+          style={{
+            fontFamily: 'Consolas, monospace',
+            fontVariantNumeric: 'tabular-nums',
+            width: 54,
+            textAlign: 'right',
+            flexShrink: 0
+          }}
+        >
           {masterDb.toFixed(1)} dB
         </span>
       </label>

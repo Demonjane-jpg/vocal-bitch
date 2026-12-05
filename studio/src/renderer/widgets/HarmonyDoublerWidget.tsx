@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, Users } from 'lucide-react';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { projectStore } from '../stores/projectStore';
@@ -16,7 +16,7 @@ interface HarmonyVoiceUI {
 
 const KEY_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
-export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
+export const HarmonyDoublerWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
   const [mode, setMode] = useState<'harmony' | 'doubler' | 'choir'>('harmony');
   const [keyRoot, setKeyRoot] = useState(0);
@@ -30,33 +30,53 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
   const [choirCount, setChoirCount] = useState(6);
   const [stretchRatio, setStretchRatio] = useState(1.0);
   const [refSourceId, setRefSourceId] = useState('');
-  const [status, setStatus] = useState<string | null>(null);
+  const [status, setStatus] = useState<{ text: string; isError: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
+  const voiceSeqRef = useRef(3);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
   const track =
+    (linkedTrackId != null ? projSnap.project.tracks.find((t) => t.id === linkedTrackId) : undefined) ??
     projSnap.project.tracks.find((t) => t.id === projSnap.selectedTrackId) ??
     projSnap.project.tracks[0];
   const clip =
     track?.clips.find((c) => c.id === projSnap.selectedClipId) ?? track?.clips[0] ?? null;
   const sr = projSnap.project.sampleRate || 48000;
+
+  // Deduplicate by sourceId so dropdown keys and values are strictly unique
+  const seenRefs = new Set<string>();
   const allOtherClips = projSnap.project.tracks.flatMap((t) =>
     t.clips
-      .filter((c) => c.sourceId !== clip?.sourceId)
-      .map((c) => ({ trackName: t.name, sourceId: c.sourceId, name: c.name }))
+      .filter((c) => {
+        if (c.sourceId === clip?.sourceId || seenRefs.has(c.sourceId)) return false;
+        seenRefs.add(c.sourceId);
+        return true;
+      })
+      .map((c) => ({ clipId: c.id, trackName: t.name, sourceId: c.sourceId, name: c.name }))
   );
 
+  const effectiveRefId = allOtherClips.some((c) => c.sourceId === refSourceId)
+    ? refSourceId
+    : allOtherClips[0]?.sourceId ?? '';
+
+  const allocDerived = async (prefix: string) => {
+    if (window.vbApi?.prepareDerivedAudioPath) {
+      return window.vbApi.prepareDerivedAudioPath(projSnap.projectDir, 'renders', prefix);
+    }
+    return window.vbApi!.prepareRecordingPath(projSnap.projectDir, prefix);
+  };
+
   const generateLayer = async () => {
-    if (!window.vbApi || !track || !clip) return;
+    if (!window.vbApi || !track || !clip || busy) return;
+    if (mode === 'harmony' && voices.length === 0) {
+      setStatus({ text: 'Add at least one harmony voice first.', isError: true });
+      return;
+    }
     setBusy(true);
     setStatus(null);
     try {
-      const targetTrackId = projectStore.addTrack(
-        mode === 'doubler' ? `${track.name} Double` : mode === 'choir' ? `${track.name} Choir` : `${track.name} Harmony`,
-        'harmony'
-      );
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, `harmony_${mode}`);
+      const target = await allocDerived(`harmony_${mode}`);
       const res = (await window.vbApi.engineCall('vocal.generateHarmony', {
         sourceId: clip.sourceId,
         outputPath: target.filePath,
@@ -69,39 +89,49 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
         scaleMask
       })) as { outputPath: string; frameCount: number };
 
-      await window.vbApi.engineCall('audio.loadSource', {
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
         sourceId: target.sourceId,
         filePath: res.outputPath
-      });
+      })) as { frameCount?: number; originalSampleRate?: number };
 
-      projectStore.addAssetAndClip(
-        targetTrackId,
+      const newTrackName =
+        mode === 'doubler'
+          ? `${track.name} Double`
+          : mode === 'choir'
+          ? `${track.name} Choir`
+          : `${track.name} Harmony`;
+
+      // Add track + asset + clip atomically AFTER RPC succeeds (no empty orphan track on error!)
+      projectStore.addTrackWithAssetAndClip(
+        newTrackName,
+        'harmony',
         {
           sourceId: target.sourceId,
           name: `${clip.name} (${mode})`,
           relativePath: target.relativePath,
           absolutePath: res.outputPath,
           sampleRate: sr,
-          originalSampleRate: sr,
-          frameCount: res.frameCount,
+          originalSampleRate: loaded?.originalSampleRate ?? sr,
+          frameCount: Number.isFinite(loaded?.frameCount) ? loaded.frameCount! : res.frameCount,
           isOriginalRecording: false,
           createdAt: new Date().toISOString()
         },
         clip.timelineStartSamples
       );
-      setStatus(`Generated ${mode} layer onto new Harmony track.`);
+      setStatus({ text: `Generated ${mode} layer onto new track '${newTrackName}'.`, isError: false });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Harmony generation failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Harmony generation failed.', isError: true });
     } finally {
       setBusy(false);
     }
   };
 
   const applyTimeStretch = async () => {
-    if (!window.vbApi || !track || !clip || Math.abs(stretchRatio - 1) < 0.01) return;
+    if (!window.vbApi || !track || !clip || busy || Math.abs(stretchRatio - 1) < 0.01) return;
     setBusy(true);
+    setStatus(null);
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, `${track.name}_stretch`);
+      const target = await allocDerived(`${track.name}_stretch`);
       const res = (await window.vbApi.engineCall('vocal.timeStretch', {
         sourceId: clip.sourceId,
         outputPath: target.filePath,
@@ -109,10 +139,10 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
         preservePitch: true
       })) as { outputPath: string; frameCount: number };
 
-      await window.vbApi.engineCall('audio.loadSource', {
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
         sourceId: target.sourceId,
         filePath: res.outputPath
-      });
+      })) as { frameCount?: number; originalSampleRate?: number };
 
       projectStore.addAssetAndClip(
         track.id,
@@ -122,38 +152,37 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
           relativePath: target.relativePath,
           absolutePath: res.outputPath,
           sampleRate: sr,
-          originalSampleRate: sr,
-          frameCount: res.frameCount,
+          originalSampleRate: loaded?.originalSampleRate ?? sr,
+          frameCount: Number.isFinite(loaded?.frameCount) ? loaded.frameCount! : res.frameCount,
           isOriginalRecording: false,
           createdAt: new Date().toISOString()
         },
         clip.timelineStartSamples
       );
-      setStatus(`Time-stretched clip ${stretchRatio.toFixed(2)}x with pitch preserved.`);
+      setStatus({ text: `Time-stretched clip ${stretchRatio.toFixed(2)}x with pitch preserved.`, isError: false });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Time stretch failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Time stretch failed.', isError: true });
     } finally {
       setBusy(false);
     }
   };
 
   const alignToReference = async () => {
-    const referenceId = refSourceId || allOtherClips[0]?.sourceId;
-    if (!window.vbApi || !track || !clip || !referenceId) return;
+    if (!window.vbApi || !track || !clip || !effectiveRefId || busy) return;
     setBusy(true);
     setStatus(null);
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, `${track.name}_aligned`);
+      const target = await allocDerived(`${track.name}_aligned`);
       const res = (await window.vbApi.engineCall('vocal.alignToReference', {
         targetSourceId: clip.sourceId,
-        referenceSourceId: referenceId,
+        referenceSourceId: effectiveRefId,
         outputPath: target.filePath
-      })) as { outputPath: string; frameCount: number; estimatedShiftMs: number };
+      })) as { outputPath: string; frameCount: number; estimatedShiftMs?: number };
 
-      await window.vbApi.engineCall('audio.loadSource', {
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
         sourceId: target.sourceId,
         filePath: res.outputPath
-      });
+      })) as { frameCount?: number; originalSampleRate?: number };
 
       projectStore.addAssetAndClip(
         track.id,
@@ -163,20 +192,23 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
           relativePath: target.relativePath,
           absolutePath: res.outputPath,
           sampleRate: sr,
-          originalSampleRate: sr,
-          frameCount: res.frameCount,
+          originalSampleRate: loaded?.originalSampleRate ?? sr,
+          frameCount: Number.isFinite(loaded?.frameCount) ? loaded.frameCount! : res.frameCount,
           isOriginalRecording: false,
           createdAt: new Date().toISOString()
         },
         clip.timelineStartSamples
       );
-      setStatus(`Aligned vocal to reference (${res.estimatedShiftMs.toFixed(1)} ms offset corrected).`);
+      const shift = Number.isFinite(res.estimatedShiftMs) ? res.estimatedShiftMs!.toFixed(1) : '0.0';
+      setStatus({ text: `Aligned vocal to reference (${shift} ms offset corrected).`, isError: false });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Alignment failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Alignment failed.', isError: true });
     } finally {
       setBusy(false);
     }
   };
+
+  const isUnityStretch = Math.abs(stretchRatio - 1.0) < 0.01;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
@@ -190,28 +222,34 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
             {m === 'harmony' ? 'Harmonies' : m === 'doubler' ? 'Stereo Doubler' : 'Choir Ensemble'}
           </button>
         ))}
-        <select
-          className="vb-select"
-          value={keyRoot}
-          onChange={(e) => setKeyRoot(Number(e.target.value))}
-          title="Harmony Key Root"
-        >
-          {KEY_NAMES.map((k, idx) => (
-            <option key={k} value={idx}>
-              Key: {k}
-            </option>
-          ))}
-        </select>
-        <select
-          className="vb-select"
-          value={scaleMask}
-          onChange={(e) => setScaleMask(Number(e.target.value))}
-          title="Harmony Scale"
-        >
-          <option value={0x0ab5}>Major</option>
-          <option value={0x05ad}>Natural Minor</option>
-          <option value={0x0fff}>Chromatic</option>
-        </select>
+        {mode === 'harmony' && (
+          <>
+            <select
+              aria-label="Harmony key root"
+              className="vb-select"
+              value={keyRoot}
+              onChange={(e) => setKeyRoot(Number(e.target.value))}
+              title="Harmony Key Root"
+            >
+              {KEY_NAMES.map((k, idx) => (
+                <option key={k} value={idx}>
+                  Key: {k}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Harmony scale"
+              className="vb-select"
+              value={scaleMask}
+              onChange={(e) => setScaleMask(Number(e.target.value))}
+              title="Harmony Scale"
+            >
+              <option value={0x0ab5}>Major</option>
+              <option value={0x05ad}>Natural Minor</option>
+              <option value={0x0fff}>Chromatic</option>
+            </select>
+          </>
+        )}
       </div>
 
       {mode === 'harmony' && (
@@ -247,8 +285,8 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
                 <option value={7}>Fifth (+7)</option>
                 <option value={12}>Octave Up (+12)</option>
               </select>
-              <label>
-                Pan {v.pan.toFixed(1)}
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <span>Pan {v.pan.toFixed(1)}</span>
                 <input
                   type="range"
                   min={-1}
@@ -259,11 +297,11 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
                     const val = Number(e.target.value);
                     setVoices((prev) => prev.map((x) => (x.id === v.id ? { ...x, pan: val } : x)));
                   }}
-                  style={{ width: 65 }}
+                  style={{ width: 60 }}
                 />
               </label>
-              <label>
-                Formant {v.formantShiftSemitones.toFixed(1)}
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <span>Formant {v.formantShiftSemitones.toFixed(1)}</span>
                 <input
                   type="range"
                   min={-3}
@@ -276,11 +314,57 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
                       prev.map((x) => (x.id === v.id ? { ...x, formantShiftSemitones: val } : x))
                     );
                   }}
-                  style={{ width: 60 }}
+                  style={{ width: 56 }}
                 />
               </label>
+              {complexity === 'advanced' && (
+                <>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <span>{v.gainDb.toFixed(0)}dB</span>
+                    <input
+                      type="range"
+                      min={-18}
+                      max={3}
+                      step={1}
+                      value={v.gainDb}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setVoices((prev) => prev.map((x) => (x.id === v.id ? { ...x, gainDb: val } : x)));
+                      }}
+                      style={{ width: 50 }}
+                    />
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <span>+{v.timingOffsetMs}ms</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={45}
+                      step={1}
+                      value={v.timingOffsetMs}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setVoices((prev) => prev.map((x) => (x.id === v.id ? { ...x, timingOffsetMs: val } : x)));
+                      }}
+                      style={{ width: 50 }}
+                    />
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <input
+                      type="checkbox"
+                      checked={v.scaleAware}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setVoices((prev) => prev.map((x) => (x.id === v.id ? { ...x, scaleAware: checked } : x)));
+                      }}
+                    />
+                    Scale
+                  </label>
+                </>
+              )}
               <button
                 className="vb-btn-icon"
+                title="Remove voice"
                 onClick={() => setVoices((prev) => prev.filter((x) => x.id !== v.id))}
               >
                 <Trash2 size={12} />
@@ -290,11 +374,12 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
           <button
             className="vb-btn"
             style={{ alignSelf: 'flex-start' }}
-            onClick={() =>
+            onClick={() => {
+              const id = `v_${voiceSeqRef.current++}_${Date.now().toString(36)}`;
               setVoices((prev) => [
                 ...prev,
                 {
-                  id: `v_${Date.now().toString(36)}`,
+                  id,
                   intervalSemitones: 12,
                   scaleAware: true,
                   gainDb: -6,
@@ -303,8 +388,8 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
                   detuneCents: 8,
                   formantShiftSemitones: 0.4
                 }
-              ])
-            }
+              ]);
+            }}
           >
             <Plus size={12} /> Add Harmony Voice
           </button>
@@ -313,29 +398,33 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
 
       {mode !== 'harmony' && (
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5 }}>
-          <label>
-            Stereo Spread: {Math.round(spread * 100)}%
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span>Stereo Spread: {Math.round(spread * 100)}%</span>
             <input type="range" min={0} max={1} step={0.05} value={spread} onChange={(e) => setSpread(Number(e.target.value))} />
           </label>
           {mode === 'doubler' ? (
-            <label>
-              Humanize: {Math.round(humanize * 100)}%
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span>Humanize: {Math.round(humanize * 100)}%</span>
               <input type="range" min={0} max={1} step={0.05} value={humanize} onChange={(e) => setHumanize(Number(e.target.value))} />
             </label>
           ) : (
-            <label>
-              Ensemble Voices: {choirCount}
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span>Ensemble Voices: {choirCount}</span>
               <input type="range" min={2} max={8} step={1} value={choirCount} onChange={(e) => setChoirCount(Number(e.target.value))} />
             </label>
           )}
         </div>
       )}
 
-      <button className="vb-btn vb-btn-primary" disabled={!clip || busy} onClick={() => void generateLayer()}>
+      <button
+        className="vb-btn vb-btn-primary"
+        disabled={!clip || busy || (mode === 'harmony' && voices.length === 0)}
+        onClick={() => void generateLayer()}
+      >
         <Users size={13} /> {busy ? 'Rendering...' : `Render ${mode} Track`}
       </button>
 
-      {/* Pitch-Preserving Time Stretch */}
+      {/* Pitch-Preserving Time Stretch & Reference Align */}
       <div
         style={{
           padding: 7,
@@ -358,31 +447,47 @@ export const HarmonyDoublerWidget: React.FC<WidgetProps> = () => {
           value={stretchRatio}
           onChange={(e) => setStretchRatio(Number(e.target.value))}
         />
-        <button className="vb-btn" disabled={!clip || busy} onClick={() => void applyTimeStretch()}>
+        <button
+          className="vb-btn"
+          disabled={!clip || busy || isUnityStretch}
+          onClick={() => void applyTimeStretch()}
+          title={isUnityStretch ? 'Adjust stretch ratio away from 1.00x first' : 'Stretch while preserving vocal pitch'}
+        >
           Apply Stretch (Keep Pitch)
         </button>
         {allOtherClips.length > 0 && (
           <>
             <select
+              aria-label="Reference clip for alignment"
               className="vb-select"
-              value={refSourceId || allOtherClips[0].sourceId}
+              value={effectiveRefId}
               onChange={(e) => setRefSourceId(e.target.value)}
               title="Reference Clip for Timing Alignment"
             >
               {allOtherClips.map((c) => (
-                <option key={c.sourceId} value={c.sourceId}>
+                <option key={`${c.clipId}_${c.sourceId}`} value={c.sourceId}>
                   Ref: {c.trackName} — {c.name}
                 </option>
               ))}
             </select>
-            <button className="vb-btn" disabled={!clip || busy} onClick={() => void alignToReference()}>
+            <button className="vb-btn" disabled={!clip || !effectiveRefId || busy} onClick={() => void alignToReference()}>
               Align Track to Reference
             </button>
           </>
         )}
       </div>
 
-      {status && <div style={{ fontSize: 11.5, color: 'var(--vb-text-secondary)' }}>{status}</div>}
+      {status && (
+        <div
+          style={{
+            fontSize: 11.5,
+            color: status.isError ? 'var(--vb-danger)' : 'var(--vb-success)',
+            wordBreak: 'break-word'
+          }}
+        >
+          {status.text}
+        </div>
+      )}
     </div>
   );
 };

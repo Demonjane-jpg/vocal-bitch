@@ -10,6 +10,7 @@ export interface ThemeTokens {
   surfaceElevatedBg: string;
   surfaceMutedBg: string;
   titleBarBg: string;
+  optionBg?: string;
   backdropBlurPx: number;
   surfaceOpacity: number;
 
@@ -24,6 +25,7 @@ export interface ThemeTokens {
   textPrimary: string;
   textSecondary: string;
   textMuted: string;
+  onAccentText?: string;
 
   // Accents & Controls
   accentPrimary: string;

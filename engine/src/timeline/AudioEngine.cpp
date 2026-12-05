@@ -1,19 +1,52 @@
 #include "vb/timeline/AudioEngine.h"
+
+#include "vb/core/Utf8Path.h"
 #include "vb/io/WavIO.h"
 #include "vb/timeline/OfflineRenderer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <thread>
+#include <unordered_set>
 
 namespace vb {
 
+namespace {
+
+std::string toLowerAscii(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+void sortTrackAutomation(std::vector<TrackState>& tracks) {
+    for (auto& tr : tracks) {
+        for (auto& lane : tr.automation) {
+            std::stable_sort(
+                lane.points.begin(),
+                lane.points.end(),
+                [](const AutomationPoint& a, const AutomationPoint& b) noexcept {
+                    return a.samplePos < b.samplePos;
+                }
+            );
+        }
+    }
+}
+
+} // namespace
+
 AudioEngine::AudioEngine() {
     rtRecordScratch_.resize(TimelineRenderer::kMaxBlockFrames * 2, 0.0f);
-    auto initial = std::make_unique<EngineSnapshot>();
-    publishSnapshot(std::move(initial));
+    rtStereoScratch_.resize(TimelineRenderer::kMaxBlockFrames * 2, 0.0f);
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        publishSnapshot(buildSnapshotLocked());
+    }
 
     // Attempt default WASAPI Shared open (soft-fails if headless environment has no audio endpoint)
     AudioDeviceConfig defCfg;
@@ -24,13 +57,36 @@ AudioEngine::AudioEngine() {
     defCfg.outputChannels = 2;
     defCfg.enableInput = true;
     std::string err;
-    deviceManager_.openAndStart(
-        defCfg,
-        [this](const float* in, uint32_t inCh, float* out, uint32_t outCh, uint32_t frames, double cpu) noexcept {
-            audioCallback(in, inCh, out, outCh, frames, cpu);
-        },
-        err
-    );
+    if (deviceManager_.openAndStart(
+            defCfg,
+            [this](const float* in, uint32_t inCh, float* out, uint32_t outCh, uint32_t frames, double cpu) noexcept {
+                audioCallback(in, inCh, out, outCh, frames, cpu);
+            },
+            err)) {
+        const AudioDeviceConfig actual = deviceManager_.activeConfig();
+        const uint32_t actualSr = clampSampleRate(actual.sampleRate);
+        activeInputChannelIndex_.store(actual.inputChannelIndex, std::memory_order_release);
+        if (actualSr != projectSampleRate_) {
+            // Re-prepare renderer off RT thread to match hardware native rate
+            deviceManager_.stopAndClose();
+            rtRenderer_.prepare(actualSr);
+            {
+                std::lock_guard<std::mutex> lock(controlMutex_);
+                projectSampleRate_ = actualSr;
+                atomicSampleRate_.store(actualSr, std::memory_order_release);
+                publishSnapshot(buildSnapshotLocked());
+            }
+            AudioDeviceConfig retryCfg = actual;
+            retryCfg.sampleRate = actualSr;
+            deviceManager_.openAndStart(
+                retryCfg,
+                [this](const float* in, uint32_t inCh, float* out, uint32_t outCh, uint32_t frames, double cpu) noexcept {
+                    audioCallback(in, inCh, out, outCh, frames, cpu);
+                },
+                err
+            );
+        }
+    }
 }
 
 AudioEngine::~AudioEngine() {
@@ -38,9 +94,31 @@ AudioEngine::~AudioEngine() {
         stopRecording(false, "");
     }
     deviceManager_.stopAndClose();
-    activeSnapshot_.store(nullptr, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(controlMutex_);
+    activeSnapshot_.store(nullptr, std::memory_order_seq_cst);
     retiredSnapshots_.clear();
     currentOwnedSnapshot_.reset();
+}
+
+std::unique_ptr<EngineSnapshot> AudioEngine::buildSnapshotLocked() {
+    auto snap = std::make_unique<EngineSnapshot>();
+    snap->version = nextSnapshotVersion_++;
+    snap->sampleRate = projectSampleRate_;
+    snap->tempoBpm = tempoBpm_;
+    snap->metronomeEnabled = metronomeEnabled_;
+    snap->metronomeVolumeDb = metronomeVolumeDb_;
+    snap->loopEnabled = loopEnabled_;
+    snap->loopStartSamples = loopStartSamples_;
+    snap->loopEndSamples = loopEndSamples_;
+    snap->masterVolumeDb = masterVolumeDb_;
+    snap->referenceAuditionActive = referenceAuditionActive_;
+    snap->mastering = mastering_;
+    snap->tracks = tracks_;
+    snap->sources.reserve(sources_.size());
+    for (const auto& [k, v] : sources_) {
+        snap->sources.emplace(k, v.buffer);
+    }
+    return snap;
 }
 
 DeviceEnumerationResult AudioEngine::listDevices(AudioApi api) {
@@ -54,6 +132,13 @@ bool AudioEngine::configureDevice(const AudioDeviceConfig& config, std::string& 
         return false;
     }
 
+    // Stop active stream first so we can safely prepare rtRenderer_ off the RT thread
+    const uint32_t desiredSr = clampSampleRate(config.sampleRate);
+    deviceManager_.stopAndClose();
+    if (desiredSr != rtRenderer_.preparedSampleRate()) {
+        rtRenderer_.prepare(desiredSr);
+    }
+
     const bool ok = deviceManager_.openAndStart(
         config,
         [this](const float* in, uint32_t inCh, float* out, uint32_t outCh, uint32_t frames, double cpu) noexcept {
@@ -61,27 +146,47 @@ bool AudioEngine::configureDevice(const AudioDeviceConfig& config, std::string& 
         },
         errorOut
     );
-
-    if (ok && config.sampleRate != projectSampleRate_) {
-        projectSampleRate_ = config.sampleRate;
-        // Re-publish snapshot with updated sample rate
-        auto snap = std::make_unique<EngineSnapshot>();
-        snap->version = nextSnapshotVersion_++;
-        snap->sampleRate = projectSampleRate_;
-        snap->tempoBpm = tempoBpm_;
-        snap->metronomeEnabled = metronomeEnabled_;
-        snap->metronomeVolumeDb = metronomeVolumeDb_;
-        snap->loopEnabled = loopEnabled_;
-        snap->loopStartSamples = loopStartSamples_;
-        snap->loopEndSamples = loopEndSamples_;
-        snap->masterVolumeDb = masterVolumeDb_;
-        snap->tracks = tracks_;
-        for (const auto& [k, v] : sources_) {
-            snap->sources.emplace(k, v.buffer);
-        }
-        publishSnapshot(std::move(snap));
+    if (!ok) {
+        return false;
     }
-    return ok;
+
+    const AudioDeviceConfig actual = deviceManager_.activeConfig();
+    const uint32_t actualSr = clampSampleRate(actual.sampleRate);
+    activeInputChannelIndex_.store(actual.inputChannelIndex, std::memory_order_release);
+
+    if (actualSr != rtRenderer_.preparedSampleRate()) {
+        deviceManager_.stopAndClose();
+        rtRenderer_.prepare(actualSr);
+        AudioDeviceConfig reopenCfg = config;
+        reopenCfg.sampleRate = actualSr;
+        if (!deviceManager_.openAndStart(
+                reopenCfg,
+                [this](const float* in, uint32_t inCh, float* out, uint32_t outCh, uint32_t frames, double cpu) noexcept {
+                    audioCallback(in, inCh, out, outCh, frames, cpu);
+                },
+                errorOut)) {
+            return false;
+        }
+    }
+
+    if (actualSr != projectSampleRate_) {
+        projectSampleRate_ = actualSr;
+        atomicSampleRate_.store(actualSr, std::memory_order_release);
+
+        // Resample already-cached audio sources to match the new device sample rate
+        for (auto& [id, entry] : sources_) {
+            if (entry.filePath.empty()) continue;
+            WavLoadResult reloaded = readWavFile(entry.filePath, actualSr);
+            if (reloaded.ok) {
+                auto bufPtr = std::make_shared<const AudioBuffer>(std::move(reloaded.buffer));
+                entry.peaks = WaveformCache::buildFromBuffer(*bufPtr);
+                entry.buffer = std::move(bufPtr);
+            }
+        }
+
+        publishSnapshot(buildSnapshotLocked());
+    }
+    return true;
 }
 
 DeviceTestResult AudioEngine::testDevice(const AudioDeviceConfig& config) {
@@ -99,49 +204,47 @@ bool AudioEngine::loadSource(
     size_t& framesOut,
     uint32_t& origRateOut
 ) {
-    std::unique_lock<std::mutex> lock(controlMutex_);
-    const uint32_t targetRate = projectSampleRate_;
-    lock.unlock();
-
-    WavLoadResult wav = readWavFile(filePath, targetRate);
-    if (!wav.ok) {
-        errorOut = wav.errorMessage;
+    if (sourceId.empty()) {
+        errorOut = "sourceId must not be empty.";
         return false;
     }
 
-    auto bufPtr = std::make_shared<const AudioBuffer>(std::move(wav.buffer));
-    WaveformCache peaks = WaveformCache::buildFromBuffer(*bufPtr);
+    // Retry once if projectSampleRate_ changes concurrently during disk decode/resample
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint32_t targetRate = 48000;
+        {
+            std::lock_guard<std::mutex> lock(controlMutex_);
+            targetRate = projectSampleRate_;
+        }
 
-    framesOut = bufPtr->frameCount;
-    origRateOut = wav.originalSampleRate;
+        WavLoadResult wav = readWavFile(filePath, targetRate);
+        if (!wav.ok) {
+            errorOut = wav.errorMessage;
+            return false;
+        }
 
-    lock.lock();
-    LoadedSourceEntry entry;
-    entry.sourceId = sourceId;
-    entry.filePath = filePath;
-    entry.buffer = std::move(bufPtr);
-    entry.peaks = std::move(peaks);
-    sources_[sourceId] = std::move(entry);
+        auto bufPtr = std::make_shared<const AudioBuffer>(std::move(wav.buffer));
+        WaveformCache peaks = WaveformCache::buildFromBuffer(*bufPtr);
 
-    // Republish snapshot so clips referencing sourceId become immediately playable
-    auto snap = std::make_unique<EngineSnapshot>();
-    snap->version = nextSnapshotVersion_++;
-    snap->sampleRate = projectSampleRate_;
-    snap->tempoBpm = tempoBpm_;
-    snap->metronomeEnabled = metronomeEnabled_;
-    snap->metronomeVolumeDb = metronomeVolumeDb_;
-    snap->loopEnabled = loopEnabled_;
-    snap->loopStartSamples = loopStartSamples_;
-    snap->loopEndSamples = loopEndSamples_;
-    snap->masterVolumeDb = masterVolumeDb_;
-    snap->referenceAuditionActive = referenceAuditionActive_;
-    snap->mastering = mastering_;
-    snap->tracks = tracks_;
-    for (const auto& [k, v] : sources_) {
-        snap->sources.emplace(k, v.buffer);
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        if (projectSampleRate_ != targetRate && attempt == 0) {
+            continue;
+        }
+
+        framesOut = bufPtr->frameCount;
+        origRateOut = wav.originalSampleRate;
+
+        LoadedSourceEntry entry;
+        entry.sourceId = sourceId;
+        entry.filePath = filePath;
+        entry.buffer = std::move(bufPtr);
+        entry.peaks = std::move(peaks);
+        sources_[sourceId] = std::move(entry);
+
+        publishSnapshot(buildSnapshotLocked());
+        return true;
     }
-    publishSnapshot(std::move(snap));
-    return true;
+    return false;
 }
 
 bool AudioEngine::getPeaks(
@@ -153,8 +256,9 @@ bool AudioEngine::getPeaks(
 ) {
     std::lock_guard<std::mutex> lock(controlMutex_);
     const auto it = sources_.find(sourceId);
-    if (it == sources_.end()) return false;
-    const int64_t effectiveEnd = endSample > 0 ? endSample : static_cast<int64_t>(it->second.buffer->frameCount);
+    if (it == sources_.end() || !it->second.buffer) return false;
+    const int64_t total = static_cast<int64_t>(it->second.buffer->frameCount);
+    const int64_t effectiveEnd = (endSample < 0) ? total : std::min(endSample, total);
     peaksOut = it->second.peaks.queryPeaks(startSample, effectiveEnd, numBins);
     return true;
 }
@@ -191,10 +295,9 @@ DenoiseResult AudioEngine::denoiseWavFile(
         errorOut = loaded.errorMessage;
         return empty;
     }
-    int64_t nStart = noiseStartSample;
+    int64_t nStart = std::max<int64_t>(0, noiseStartSample);
     int64_t nEnd = noiseEndSample;
     if (nEnd <= nStart) {
-        // Auto-select quietest first 0.5s or full buffer noise estimate
         nStart = 0;
         nEnd = std::min<int64_t>(static_cast<int64_t>(loaded.buffer.frameCount), loaded.buffer.sampleRate / 2);
     }
@@ -382,6 +485,7 @@ bool AudioEngine::measureMixLoudness(SongAnalysisResult& out, std::string& error
         }
         localCopy = std::make_unique<EngineSnapshot>(*currentOwnedSnapshot_);
     }
+    localCopy->referenceAuditionActive = false;
     AudioBuffer rendered;
     if (!OfflineRenderer::renderToBuffer(*localCopy, 0, -1, rendered, errorOut)) {
         return false;
@@ -443,6 +547,10 @@ bool AudioEngine::renderMidiToWav(
     std::string& errorOut
 ) {
     const AudioBuffer buf = MidiEngine::synthesizeMidiNotes(notes, instrument, sampleRate);
+    if (buf.empty()) {
+        errorOut = "No valid MIDI notes to synthesize.";
+        return false;
+    }
     const WavWriteResult wr = writeWavFile(outputPath, buf, BitDepth::Int24, false);
     if (!wr.ok) {
         errorOut = wr.errorMessage;
@@ -460,6 +568,11 @@ bool AudioEngine::batchExportStems(
     std::vector<std::string>& exportedFilesOut,
     std::string& errorOut
 ) {
+    if (outputDir.empty()) {
+        errorOut = "Output directory must not be empty.";
+        return false;
+    }
+
     std::unique_ptr<EngineSnapshot> baseSnap;
     {
         std::lock_guard<std::mutex> lock(controlMutex_);
@@ -469,9 +582,11 @@ bool AudioEngine::batchExportStems(
         }
         baseSnap = std::make_unique<EngineSnapshot>(*currentOwnedSnapshot_);
     }
+    baseSnap->referenceAuditionActive = false;
 
+    const std::filesystem::path dirPath = pathFromUtf8(outputDir);
     try {
-        std::filesystem::create_directories(outputDir);
+        std::filesystem::create_directories(dirPath);
     } catch (const std::exception& e) {
         errorOut = e.what();
         return false;
@@ -489,9 +604,22 @@ bool AudioEngine::batchExportStems(
         return clean.empty() ? std::string("track") : clean;
     };
 
-    // 1. Export each non-muted, non-reference track with clips isolated cleanly
+    std::unordered_set<std::string> usedLowerNames;
+    usedLowerNames.insert("master"); // Reserve MASTER.wav strictly for the full mixdown
+    std::string stemErrors;
+
+    // 1. Export each non-muted, non-reference track with audible clips isolated cleanly
     for (const auto& tr : baseSnap->tracks) {
         if (tr.isReference || tr.mute || tr.clips.empty()) continue;
+        bool hasPlayableClip = false;
+        for (const auto& c : tr.clips) {
+            if (!c.muted && c.durationSamples > 0) {
+                hasPlayableClip = true;
+                break;
+            }
+        }
+        if (!hasPlayableClip) continue;
+
         EngineSnapshot stemSnap = *baseSnap;
         stemSnap.referenceAuditionActive = false;
         stemSnap.mastering = MasteringParams{}; // Dry-master bus stems keep track FX & sends cleanly
@@ -501,8 +629,18 @@ bool AudioEngine::batchExportStems(
                 st.mute = (st.id != tr.id);
             }
         }
-        const std::string stemPath =
-            (std::filesystem::path(outputDir) / (sanitizeName(tr.name) + ".wav")).string();
+
+        std::string baseName = sanitizeName(tr.name);
+        if (toLowerAscii(baseName) == "master") {
+            baseName += "_track";
+        }
+        std::string candidate = baseName;
+        int suffix = 2;
+        while (!usedLowerNames.insert(toLowerAscii(candidate)).second) {
+            candidate = baseName + "_" + std::to_string(suffix++);
+        }
+
+        const std::string stemPath = pathToUtf8(dirPath / pathFromUtf8(candidate + ".wav"));
         ExportWavRequest req;
         req.outputPath = stemPath;
         req.sampleRate = sampleRate;
@@ -512,11 +650,14 @@ bool AudioEngine::batchExportStems(
         const ExportWavResult res = OfflineRenderer::renderToWav(stemSnap, req, nullptr, nullptr);
         if (res.ok) {
             exportedFilesOut.push_back(stemPath);
+        } else {
+            if (!stemErrors.empty()) stemErrors += "; ";
+            stemErrors += candidate + ": " + res.errorMessage;
         }
     }
 
     // 2. Export full Master mix
-    const std::string masterPath = (std::filesystem::path(outputDir) / "MASTER.wav").string();
+    const std::string masterPath = pathToUtf8(dirPath / pathFromUtf8("MASTER.wav"));
     ExportWavRequest masterReq;
     masterReq.outputPath = masterPath;
     masterReq.sampleRate = sampleRate;
@@ -527,10 +668,18 @@ bool AudioEngine::batchExportStems(
     masterReq.ceilingDb = baseSnap->mastering.limiter.ceilingDb;
     const ExportWavResult masterRes = OfflineRenderer::renderToWav(*baseSnap, masterReq, nullptr, nullptr);
     if (!masterRes.ok) {
-        errorOut = masterRes.errorMessage;
-        return exportedFilesOut.empty() ? false : true;
+        errorOut = "MASTER.wav failed: " + masterRes.errorMessage;
+        if (!stemErrors.empty()) {
+            errorOut += " (stem errors: " + stemErrors + ")";
+        }
+        return false;
     }
     exportedFilesOut.push_back(masterPath);
+
+    if (!stemErrors.empty()) {
+        errorOut = "One or more stems failed: " + stemErrors;
+        return false;
+    }
     return true;
 }
 
@@ -547,46 +696,41 @@ void AudioEngine::updateProjectGraph(
     MasteringParams mastering,
     bool referenceAuditionActive
 ) {
+    sortTrackAutomation(tracks);
+
     std::lock_guard<std::mutex> lock(controlMutex_);
-    projectSampleRate_ = sampleRate > 0 ? sampleRate : projectSampleRate_;
-    tempoBpm_ = tempoBpm > 1.0 ? tempoBpm : tempoBpm_;
+    if (sampleRate > 0) {
+        const uint32_t clampedSr = clampSampleRate(sampleRate);
+        if (clampedSr != projectSampleRate_ && !deviceManager_.isStreamRunning()) {
+            projectSampleRate_ = clampedSr;
+            atomicSampleRate_.store(clampedSr, std::memory_order_release);
+            rtRenderer_.prepare(clampedSr);
+        }
+    }
+    tempoBpm_ = clampFiniteD(tempoBpm, 20.0, 999.0, tempoBpm_);
     metronomeEnabled_ = metronomeEnabled;
-    metronomeVolumeDb_ = metronomeVolumeDb;
+    metronomeVolumeDb_ = clampFinite(metronomeVolumeDb, kMinGainDb, 12.0f, -6.0f);
     loopEnabled_ = loopEnabled;
     loopStartSamples_ = std::max<int64_t>(0, loopStartSamples);
     loopEndSamples_ = std::max<int64_t>(loopStartSamples_, loopEndSamples);
-    masterVolumeDb_ = masterVolumeDb;
+    masterVolumeDb_ = clampFinite(masterVolumeDb, kMinGainDb, 24.0f, 0.0f);
     mastering_ = mastering;
     referenceAuditionActive_ = referenceAuditionActive;
     tracks_ = std::move(tracks);
 
-    auto snap = std::make_unique<EngineSnapshot>();
-    snap->version = nextSnapshotVersion_++;
-    snap->sampleRate = projectSampleRate_;
-    snap->tempoBpm = tempoBpm_;
-    snap->metronomeEnabled = metronomeEnabled_;
-    snap->metronomeVolumeDb = metronomeVolumeDb_;
-    snap->loopEnabled = loopEnabled_;
-    snap->loopStartSamples = loopStartSamples_;
-    snap->loopEndSamples = loopEndSamples_;
-    snap->masterVolumeDb = masterVolumeDb_;
-    snap->referenceAuditionActive = referenceAuditionActive_;
-    snap->mastering = mastering_;
-    snap->tracks = tracks_;
-    for (const auto& [k, v] : sources_) {
-        snap->sources.emplace(k, v.buffer);
-    }
-
-    publishSnapshot(std::move(snap));
+    publishSnapshot(buildSnapshotLocked());
 }
 
 void AudioEngine::publishSnapshot(std::unique_ptr<EngineSnapshot> nextSnapshot) {
-    const uint64_t epochAtSwap = rtEpoch_.load(std::memory_order_acquire);
-    activeSnapshot_.store(nextSnapshot.get(), std::memory_order_release);
+    // Store new snapshot pointer FIRST with seq_cst, THEN observe rtEpoch_ with seq_cst.
+    // Paired with RT callback's seq_cst fetch_add(1) BEFORE seq_cst load(activeSnapshot_),
+    // this establishes a total order guaranteeing zero use-after-free.
+    activeSnapshot_.store(nextSnapshot.get(), std::memory_order_seq_cst);
+    const uint64_t epochAfterSwap = rtEpoch_.load(std::memory_order_seq_cst);
     if (currentOwnedSnapshot_) {
         retiredSnapshots_.push_back(RetiredSnapshot{
             std::move(currentOwnedSnapshot_),
-            epochAtSwap
+            epochAfterSwap
         });
     }
     currentOwnedSnapshot_ = std::move(nextSnapshot);
@@ -595,14 +739,17 @@ void AudioEngine::publishSnapshot(std::unique_ptr<EngineSnapshot> nextSnapshot) 
 
 void AudioEngine::reclaimRetiredSnapshots() {
     const uint64_t currentEpoch = rtEpoch_.load(std::memory_order_acquire);
-    // If stream is not running, RT epoch isn't advancing so it's safe to reclaim immediately
     const bool running = deviceManager_.isStreamRunning();
     retiredSnapshots_.erase(
         std::remove_if(
             retiredSnapshots_.begin(),
             retiredSnapshots_.end(),
             [&](const RetiredSnapshot& r) {
-                return !running || currentEpoch > r.retiredAfterEpoch + 1;
+                if (!running) return true;
+                // Even epochAfterSwap => no RT callback was inside its critical section at swap time.
+                if ((r.retiredAfterEpoch & 1u) == 0u) return true;
+                // Odd epochAfterSwap => wait until that single RT callback exits (advances epoch).
+                return currentEpoch != r.retiredAfterEpoch;
             }
         ),
         retiredSnapshots_.end()
@@ -610,7 +757,7 @@ void AudioEngine::reclaimRetiredSnapshots() {
 }
 
 void AudioEngine::play() {
-    rtMetroState_.lastBeatIndex = -1;
+    metroResetPending_.store(true, std::memory_order_release);
     isPlaying_.store(true, std::memory_order_release);
 }
 
@@ -624,12 +771,14 @@ void AudioEngine::stop() {
         stopRecording(false, "");
     }
     playheadSamples_.store(0, std::memory_order_release);
-    rtMetroState_.lastBeatIndex = -1;
+    metroResetPending_.store(true, std::memory_order_release);
 }
 
-void AudioEngine::seek(int64_t samplePos) {
-    playheadSamples_.store(std::max<int64_t>(0, samplePos), std::memory_order_release);
-    rtMetroState_.lastBeatIndex = -1;
+int64_t AudioEngine::seek(int64_t samplePos) {
+    const int64_t clamped = std::max<int64_t>(0, samplePos);
+    playheadSamples_.store(clamped, std::memory_order_release);
+    metroResetPending_.store(true, std::memory_order_release);
+    return clamped;
 }
 
 void AudioEngine::setLoop(bool enabled, int64_t startSamples, int64_t endSamples) {
@@ -637,27 +786,17 @@ void AudioEngine::setLoop(bool enabled, int64_t startSamples, int64_t endSamples
     loopEnabled_ = enabled;
     loopStartSamples_ = std::max<int64_t>(0, startSamples);
     loopEndSamples_ = std::max<int64_t>(loopStartSamples_, endSamples);
-
-    auto snap = std::make_unique<EngineSnapshot>(*currentOwnedSnapshot_);
-    snap->version = nextSnapshotVersion_++;
-    snap->loopEnabled = loopEnabled_;
-    snap->loopStartSamples = loopStartSamples_;
-    snap->loopEndSamples = loopEndSamples_;
-    publishSnapshot(std::move(snap));
+    publishSnapshot(buildSnapshotLocked());
 }
 
 void AudioEngine::setMetronome(bool enabled, float volumeDb, double tempoBpm) {
     std::lock_guard<std::mutex> lock(controlMutex_);
     metronomeEnabled_ = enabled;
-    metronomeVolumeDb_ = volumeDb;
-    if (tempoBpm > 1.0) tempoBpm_ = tempoBpm;
-
-    auto snap = std::make_unique<EngineSnapshot>(*currentOwnedSnapshot_);
-    snap->version = nextSnapshotVersion_++;
-    snap->metronomeEnabled = metronomeEnabled_;
-    snap->metronomeVolumeDb = metronomeVolumeDb_;
-    snap->tempoBpm = tempoBpm_;
-    publishSnapshot(std::move(snap));
+    metronomeVolumeDb_ = clampFinite(volumeDb, kMinGainDb, 12.0f, -6.0f);
+    if (std::isfinite(tempoBpm) && tempoBpm > 1.0) {
+        tempoBpm_ = clampFiniteD(tempoBpm, 20.0, 999.0, tempoBpm_);
+    }
+    publishSnapshot(buildSnapshotLocked());
 }
 
 bool AudioEngine::startRecording(const std::string& outputWavPath, uint64_t targetTrackId, std::string& errorOut) {
@@ -666,33 +805,48 @@ bool AudioEngine::startRecording(const std::string& outputWavPath, uint64_t targ
         errorOut = "Recording is already in progress.";
         return false;
     }
-    if (!deviceManager_.isStreamRunning()) {
-        errorOut = "Audio stream is not active. Configure an audio device first.";
+    if (!deviceManager_.isStreamRunning() || deviceManager_.wasDeviceDisconnected()) {
+        errorOut = "Audio stream is not active or device was disconnected. Configure an audio device first.";
+        return false;
+    }
+    if (!deviceManager_.hasCaptureStream()) {
+        errorOut = "Active audio device is playback-only (no capture microphone stream open). Enable input in Audio Devices.";
         return false;
     }
 
     if (!recorder_.start(outputWavPath, projectSampleRate_, 2, BitDepth::Int24)) {
-        errorOut = "Unable to create WAV file for recording: " + outputWavPath;
+        const std::string recErr = recorder_.lastError();
+        errorOut = recErr.empty()
+            ? ("Unable to create WAV file for recording: " + outputWavPath)
+            : recErr;
         return false;
     }
 
     recordStartSample_.store(playheadSamples_.load(std::memory_order_acquire), std::memory_order_release);
     recordTargetTrackId_.store(targetTrackId, std::memory_order_release);
+    metroResetPending_.store(true, std::memory_order_release);
     isRecording_.store(true, std::memory_order_release);
     isPlaying_.store(true, std::memory_order_release);
     return true;
 }
 
 RecordingStopResult AudioEngine::stopRecording(bool loadIntoSourceCache, const std::string& newSourceId) {
-    isRecording_.store(false, std::memory_order_release);
-    isPlaying_.store(false, std::memory_order_release);
-    RecordingStopResult res = recorder_.stop();
+    RecordingStopResult res;
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        isRecording_.store(false, std::memory_order_release);
+        isPlaying_.store(false, std::memory_order_release);
+        res = recorder_.stop();
+    }
 
     if (res.ok && loadIntoSourceCache && !newSourceId.empty() && res.framesWritten > 0) {
         std::string err;
         size_t frames = 0;
         uint32_t rate = 0;
-        loadSource(newSourceId, res.filePath, err, frames, rate);
+        if (!loadSource(newSourceId, res.filePath, err, frames, rate)) {
+            res.ok = false;
+            res.errorMessage = "Recording saved to disk, but failed to load into engine cache: " + err;
+        }
     }
     return res;
 }
@@ -706,18 +860,33 @@ ExportWavResult AudioEngine::exportWav(const ExportWavRequest& req, std::atomic<
         }
         localCopy = std::make_unique<EngineSnapshot>(*currentOwnedSnapshot_);
     }
+    if (!req.honorReferenceAudition) {
+        localCopy->referenceAuditionActive = false;
+    }
     return OfflineRenderer::renderToWav(*localCopy, req, nullptr, cancelFlag);
 }
 
 EngineTelemetry AudioEngine::getTelemetry() const noexcept {
-    EngineTelemetry copy;
-    for (;;) {
-        const uint64_t s1 = telemetrySeq_.load(std::memory_order_acquire);
-        if (s1 & 1u) continue;
+    EngineTelemetry copy{};
+    for (int tries = 0; tries < 64; ++tries) {
+        const uint64_t s1 = telemetrySeq_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (s1 & 1u) {
+            std::this_thread::yield();
+            continue;
+        }
         copy = telemetryBuffer_;
-        const uint64_t s2 = telemetrySeq_.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = telemetrySeq_.load(std::memory_order_relaxed);
         if (s1 == s2) break;
     }
+
+    // Overlay authoritative live atomics so seek/stop/idle states are never stale
+    copy.playheadSamples = playheadSamples_.load(std::memory_order_acquire);
+    copy.isPlaying = isPlaying_.load(std::memory_order_acquire);
+    copy.isRecording = isRecording_.load(std::memory_order_acquire);
+    copy.recordedFrames = recorder_.framesWritten();
+    copy.sampleRate = atomicSampleRate_.load(std::memory_order_acquire);
     copy.deviceConnected = deviceManager_.isStreamRunning() && !deviceManager_.wasDeviceDisconnected();
     copy.estimatedLatencyMs = deviceManager_.estimatedLatencyMs();
     return copy;
@@ -732,30 +901,47 @@ void AudioEngine::audioCallback(
     double
 ) noexcept {
     const auto cbStart = std::chrono::steady_clock::now();
-    rtEpoch_.fetch_add(1, std::memory_order_acq_rel);
 
-    const size_t nFrames = std::min<size_t>(frameCount, TimelineRenderer::kMaxBlockFrames);
-    const EngineSnapshot* snap = activeSnapshot_.load(std::memory_order_acquire);
+    // RCU critical section enter: odd epoch BEFORE loading activeSnapshot_ (both seq_cst)
+    rtEpoch_.fetch_add(1, std::memory_order_seq_cst);
+    const EngineSnapshot* snap = activeSnapshot_.load(std::memory_order_seq_cst);
 
-    // Zero output if no output buffer or channels
-    if (outputInterleaved && outputChannels > 0) {
-        std::memset(outputInterleaved, 0, nFrames * outputChannels * sizeof(float));
+    if (frameCount == 0) {
+        rtEpoch_.fetch_add(1, std::memory_order_release);
+        return;
     }
 
-    // 1. Measure real hardware input & optionally record / monitor
-    float inPeakL = 0.0f;
-    float inPeakR = 0.0f;
-    bool inClip = false;
-    float liveMin = 0.0f;
-    float liveMax = 0.0f;
+    // Zero FULL output buffer regardless of frameCount or channel count
+    if (outputInterleaved && outputChannels > 0) {
+        std::memset(outputInterleaved, 0, static_cast<size_t>(frameCount) * outputChannels * sizeof(float));
+    }
+
+    if (metroResetPending_.exchange(false, std::memory_order_acq_rel)) {
+        rtMetroState_.lastBeatIndex = -1;
+        rtMetroState_.samplesRemaining = 0;
+        rtMetroState_.env = 0.0f;
+    }
+
+    const bool recording = isRecording_.load(std::memory_order_acquire);
+    const uint64_t targetTrackId = recordTargetTrackId_.load(std::memory_order_acquire);
 
     float armedMonitorGain = 0.0f;
     float armedInputGain = 1.0f;
+    bool foundTargetGain = false;
+    bool foundAnyArmedGain = false;
     bool anyMonitor = false;
     if (snap) {
         for (const auto& t : snap->tracks) {
-            if (t.armed) {
+            if (t.isReference) continue;
+            if (recording && targetTrackId != 0 && t.id == targetTrackId) {
                 armedInputGain = dbToLinear(t.inputGainDb);
+                foundTargetGain = true;
+            }
+            if (t.armed) {
+                if (!foundTargetGain && !foundAnyArmedGain) {
+                    armedInputGain = dbToLinear(t.inputGainDb);
+                    foundAnyArmedGain = true;
+                }
                 if (t.monitorInput) {
                     anyMonitor = true;
                     armedMonitorGain = std::max(armedMonitorGain, dbToLinear(t.volumeDb));
@@ -764,106 +950,194 @@ void AudioEngine::audioCallback(
         }
     }
 
-    if (inputInterleaved && inputChannels > 0) {
-        for (size_t i = 0; i < nFrames; ++i) {
-            const float sL = sanitizeSample(inputInterleaved[i * inputChannels + 0]) * armedInputGain;
-            const float sR = (inputChannels > 1)
-                ? sanitizeSample(inputInterleaved[i * inputChannels + 1]) * armedInputGain
-                : sL;
-            rtRecordScratch_[i * 2 + 0] = sL;
-            rtRecordScratch_[i * 2 + 1] = sR;
+    const uint32_t chOffset = (inputChannels > 0)
+        ? std::min(activeInputChannelIndex_.load(std::memory_order_acquire), inputChannels - 1)
+        : 0u;
 
-            const float aL = std::abs(sL);
-            const float aR = std::abs(sR);
-            if (aL > inPeakL) inPeakL = aL;
-            if (aR > inPeakR) inPeakR = aR;
-            if (aL > 1.0f || aR > 1.0f) inClip = true;
+    float inPeakL = 0.0f;
+    float inPeakR = 0.0f;
+    bool inClip = false;
+    float liveMin = 0.0f;
+    float liveMax = 0.0f;
 
-            if (sL < liveMin) liveMin = sL;
-            if (sL > liveMax) liveMax = sL;
-        }
-
-        if (isRecording_.load(std::memory_order_acquire)) {
-            recorder_.pushSamplesFromRtThread(rtRecordScratch_.data(), nFrames);
-        }
-    }
-
-    // 2. Render timeline playback when playing
     RenderBlockStats stats{};
-    int64_t pos = playheadSamples_.load(std::memory_order_acquire);
-    const bool playing = isPlaying_.load(std::memory_order_acquire);
+    double masterSqSumL = 0.0;
+    double masterSqSumR = 0.0;
+    std::array<double, kMaxTelemetryTracks> trackSqSumL{};
+    std::array<double, kMaxTelemetryTracks> trackSqSumR{};
 
-    if (snap && playing && outputInterleaved && outputChannels >= 2) {
-        if (snap->loopEnabled && snap->loopEndSamples > snap->loopStartSamples && !isRecording_.load(std::memory_order_acquire)) {
-            size_t rendered = 0;
-            while (rendered < nFrames) {
-                if (pos >= snap->loopEndSamples) {
-                    pos = snap->loopStartSamples;
-                }
-                const int64_t untilLoop = snap->loopEndSamples - pos;
-                const size_t chunk = std::min<size_t>(nFrames - rendered, static_cast<size_t>(std::max<int64_t>(1, untilLoop)));
-                RenderBlockStats chunkStats{};
-                rtRenderer_.renderBlock(
-                    *snap,
-                    pos,
-                    outputInterleaved + rendered * 2,
-                    chunk,
-                    chunkStats,
-                    rtMetroState_,
-                    true
-                );
-                stats.masterPeakL = std::max(stats.masterPeakL, chunkStats.masterPeakL);
-                stats.masterPeakR = std::max(stats.masterPeakR, chunkStats.masterPeakR);
-                stats.masterRmsL = std::max(stats.masterRmsL, chunkStats.masterRmsL);
-                stats.masterRmsR = std::max(stats.masterRmsR, chunkStats.masterRmsR);
-                stats.masterMomentaryLufs = chunkStats.masterMomentaryLufs;
-                stats.masterShortTermLufs = chunkStats.masterShortTermLufs;
-                stats.masterTruePeakDb = std::max(stats.masterTruePeakDb, chunkStats.masterTruePeakDb);
-                stats.masterLimiterGrDb = std::max(stats.masterLimiterGrDb, chunkStats.masterLimiterGrDb);
-                stats.masterClipping = stats.masterClipping || chunkStats.masterClipping;
-                stats.trackCount = chunkStats.trackCount;
-                stats.trackMeters = chunkStats.trackMeters;
-                pos += static_cast<int64_t>(chunk);
-                rendered += chunk;
+    const int64_t startPos = playheadSamples_.load(std::memory_order_acquire);
+    int64_t pos = startPos;
+    const bool playing = isPlaying_.load(std::memory_order_acquire);
+    const float masterLin = snap ? dbToLinear(snap->masterVolumeDb) : 1.0f;
+    const float monGain = armedMonitorGain * masterLin;
+
+    size_t done = 0;
+    while (done < frameCount) {
+        const size_t nFrames = std::min<size_t>(frameCount - done, TimelineRenderer::kMaxBlockFrames);
+
+        // 1. Capture real hardware input
+        if (inputInterleaved && inputChannels > 0) {
+            const float* inPtr = inputInterleaved + done * inputChannels;
+            for (size_t i = 0; i < nFrames; ++i) {
+                const size_t base = i * inputChannels;
+                const float sL = sanitizeSample(inPtr[base + chOffset]) * armedInputGain;
+                const float sR = (chOffset + 1 < inputChannels)
+                    ? sanitizeSample(inPtr[base + chOffset + 1]) * armedInputGain
+                    : sL;
+                rtRecordScratch_[i * 2 + 0] = sL;
+                rtRecordScratch_[i * 2 + 1] = sR;
+
+                const float aL = std::abs(sL);
+                const float aR = std::abs(sR);
+                if (aL > inPeakL) inPeakL = aL;
+                if (aR > inPeakR) inPeakR = aR;
+                if (aL > 1.0f || aR > 1.0f) inClip = true;
+
+                if (sL < liveMin) liveMin = sL;
+                if (sL > liveMax) liveMax = sL;
             }
-        } else {
-            rtRenderer_.renderBlock(*snap, pos, outputInterleaved, nFrames, stats, rtMetroState_, true);
-            pos += static_cast<int64_t>(nFrames);
+
+            if (recording) {
+                recorder_.pushSamplesFromRtThread(rtRecordScratch_.data(), nFrames);
+            }
         }
-        playheadSamples_.store(pos, std::memory_order_release);
+
+        // 2. Render timeline stereo mix into pre-allocated rtStereoScratch_
+        std::fill_n(rtStereoScratch_.data(), nFrames * 2, 0.0f);
+        if (snap && playing) {
+            if (snap->loopEnabled && snap->loopEndSamples > snap->loopStartSamples && !recording) {
+                size_t rendered = 0;
+                while (rendered < nFrames) {
+                    if (pos >= snap->loopEndSamples) {
+                        pos = snap->loopStartSamples;
+                        rtMetroState_.lastBeatIndex = -1;
+                    }
+                    const int64_t untilLoop = snap->loopEndSamples - pos;
+                    const size_t chunk = std::min<size_t>(
+                        nFrames - rendered,
+                        static_cast<size_t>(std::max<int64_t>(1, untilLoop))
+                    );
+                    RenderBlockStats cs{};
+                    rtRenderer_.renderBlock(
+                        *snap,
+                        pos,
+                        rtStereoScratch_.data() + rendered * 2,
+                        chunk,
+                        cs,
+                        rtMetroState_,
+                        true
+                    );
+                    const double cD = static_cast<double>(chunk);
+                    stats.masterPeakL = std::max(stats.masterPeakL, cs.masterPeakL);
+                    stats.masterPeakR = std::max(stats.masterPeakR, cs.masterPeakR);
+                    masterSqSumL += static_cast<double>(cs.masterRmsL) * static_cast<double>(cs.masterRmsL) * cD;
+                    masterSqSumR += static_cast<double>(cs.masterRmsR) * static_cast<double>(cs.masterRmsR) * cD;
+                    stats.masterMomentaryLufs = cs.masterMomentaryLufs;
+                    stats.masterShortTermLufs = cs.masterShortTermLufs;
+                    stats.masterTruePeakDb = std::max(stats.masterTruePeakDb, cs.masterTruePeakDb);
+                    stats.masterLimiterGrDb = std::max(stats.masterLimiterGrDb, cs.masterLimiterGrDb);
+                    stats.masterClipping = stats.masterClipping || cs.masterClipping;
+                    stats.trackCount = cs.trackCount;
+                    for (uint32_t ti = 0; ti < cs.trackCount && ti < kMaxTelemetryTracks; ++ti) {
+                        auto& dst = stats.trackMeters[ti];
+                        const auto& src = cs.trackMeters[ti];
+                        dst.trackId = src.trackId;
+                        dst.peakL = std::max(dst.peakL, src.peakL);
+                        dst.peakR = std::max(dst.peakR, src.peakR);
+                        dst.gainReductionDb = std::max(dst.gainReductionDb, src.gainReductionDb);
+                        trackSqSumL[ti] += static_cast<double>(src.rmsL) * static_cast<double>(src.rmsL) * cD;
+                        trackSqSumR[ti] += static_cast<double>(src.rmsR) * static_cast<double>(src.rmsR) * cD;
+                    }
+                    pos += static_cast<int64_t>(chunk);
+                    rendered += chunk;
+                }
+            } else {
+                RenderBlockStats cs{};
+                rtRenderer_.renderBlock(*snap, pos, rtStereoScratch_.data(), nFrames, cs, rtMetroState_, true);
+                const double cD = static_cast<double>(nFrames);
+                stats.masterPeakL = std::max(stats.masterPeakL, cs.masterPeakL);
+                stats.masterPeakR = std::max(stats.masterPeakR, cs.masterPeakR);
+                masterSqSumL += static_cast<double>(cs.masterRmsL) * static_cast<double>(cs.masterRmsL) * cD;
+                masterSqSumR += static_cast<double>(cs.masterRmsR) * static_cast<double>(cs.masterRmsR) * cD;
+                stats.masterMomentaryLufs = cs.masterMomentaryLufs;
+                stats.masterShortTermLufs = cs.masterShortTermLufs;
+                stats.masterTruePeakDb = std::max(stats.masterTruePeakDb, cs.masterTruePeakDb);
+                stats.masterLimiterGrDb = std::max(stats.masterLimiterGrDb, cs.masterLimiterGrDb);
+                stats.masterClipping = stats.masterClipping || cs.masterClipping;
+                stats.trackCount = cs.trackCount;
+                for (uint32_t ti = 0; ti < cs.trackCount && ti < kMaxTelemetryTracks; ++ti) {
+                    auto& dst = stats.trackMeters[ti];
+                    const auto& src = cs.trackMeters[ti];
+                    dst.trackId = src.trackId;
+                    dst.peakL = std::max(dst.peakL, src.peakL);
+                    dst.peakR = std::max(dst.peakR, src.peakR);
+                    dst.gainReductionDb = std::max(dst.gainReductionDb, src.gainReductionDb);
+                    trackSqSumL[ti] += static_cast<double>(src.rmsL) * static_cast<double>(src.rmsL) * cD;
+                    trackSqSumR[ti] += static_cast<double>(src.rmsR) * static_cast<double>(src.rmsR) * cD;
+                }
+                pos += static_cast<int64_t>(nFrames);
+            }
+        }
+
+        // 3. Mix dry software monitoring and scatter cleanly to 1-ch, 2-ch, or multi-ch outputs
+        if (outputInterleaved && outputChannels > 0) {
+            const bool mixMon = anyMonitor && inputInterleaved && inputChannels > 0;
+            float* outPtr = outputInterleaved + done * outputChannels;
+            for (size_t i = 0; i < nFrames; ++i) {
+                float outL = rtStereoScratch_[i * 2 + 0];
+                float outR = rtStereoScratch_[i * 2 + 1];
+                if (mixMon) {
+                    outL = sanitizeSample(outL + rtRecordScratch_[i * 2 + 0] * monGain);
+                    outR = sanitizeSample(outR + rtRecordScratch_[i * 2 + 1] * monGain);
+                    stats.masterPeakL = std::max(stats.masterPeakL, std::abs(outL));
+                    stats.masterPeakR = std::max(stats.masterPeakR, std::abs(outR));
+                    if (std::abs(outL) > 1.0f || std::abs(outR) > 1.0f) stats.masterClipping = true;
+                }
+                if (outputChannels == 1) {
+                    outPtr[i] = 0.5f * (outL + outR);
+                } else {
+                    outPtr[i * outputChannels + 0] = outL;
+                    outPtr[i * outputChannels + 1] = outR;
+                }
+            }
+        }
+
+        done += nFrames;
     }
 
-    // 3. Add dry software monitoring of armed input (non-destructive)
-    if (anyMonitor && inputInterleaved && inputChannels > 0 && outputInterleaved && outputChannels >= 2) {
-        const float masterLin = snap ? dbToLinear(snap->masterVolumeDb) : 1.0f;
-        const float monGain = armedMonitorGain * masterLin;
-        for (size_t i = 0; i < nFrames; ++i) {
-            const float outL = sanitizeSample(outputInterleaved[i * outputChannels + 0] + rtRecordScratch_[i * 2 + 0] * monGain);
-            const float outR = sanitizeSample(outputInterleaved[i * outputChannels + 1] + rtRecordScratch_[i * 2 + 1] * monGain);
-            outputInterleaved[i * outputChannels + 0] = outL;
-            outputInterleaved[i * outputChannels + 1] = outR;
-            stats.masterPeakL = std::max(stats.masterPeakL, std::abs(outL));
-            stats.masterPeakR = std::max(stats.masterPeakR, std::abs(outR));
-            if (std::abs(outL) > 1.0f || std::abs(outR) > 1.0f) stats.masterClipping = true;
+    if (snap && playing) {
+        const double totalD = static_cast<double>(frameCount);
+        stats.masterRmsL = static_cast<float>(std::sqrt(masterSqSumL / totalD));
+        stats.masterRmsR = static_cast<float>(std::sqrt(masterSqSumR / totalD));
+        for (uint32_t ti = 0; ti < stats.trackCount && ti < kMaxTelemetryTracks; ++ti) {
+            stats.trackMeters[ti].rmsL = static_cast<float>(std::sqrt(trackSqSumL[ti] / totalD));
+            stats.trackMeters[ti].rmsR = static_cast<float>(std::sqrt(trackSqSumR[ti] / totalD));
         }
+
+        // Only commit advanced playhead if seek()/stop() did not concurrently reposition it
+        int64_t expected = startPos;
+        playheadSamples_.compare_exchange_strong(expected, pos, std::memory_order_acq_rel, std::memory_order_relaxed);
     }
 
     const auto cbEnd = std::chrono::steady_clock::now();
     const double elapsedUs = std::chrono::duration<double, std::micro>(cbEnd - cbStart).count();
-    const uint32_t sr = snap ? snap->sampleRate : 48000;
-    const double budgetUs = (static_cast<double>(nFrames) / static_cast<double>(sr)) * 1'000'000.0;
+    const uint32_t sr = clampSampleRate(snap ? snap->sampleRate : atomicSampleRate_.load(std::memory_order_relaxed));
+    const double budgetUs = (static_cast<double>(frameCount) / static_cast<double>(sr)) * 1'000'000.0;
     const float cpuPct = budgetUs > 0.0 ? static_cast<float>((elapsedUs / budgetUs) * 100.0) : 0.0f;
     if (cpuPct > 98.0f) {
         xrunCount_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // 4. Publish lock-free telemetry snapshot via seqlock
-    telemetrySeq_.fetch_add(1, std::memory_order_release); // odd = write in progress
+    // 4. Publish lock-free telemetry snapshot via properly fenced seqlock
+    telemetrySeq_.fetch_add(1, std::memory_order_relaxed); // odd = write in progress
+    std::atomic_thread_fence(std::memory_order_release);
+
     telemetryBuffer_.playheadSamples = pos;
     telemetryBuffer_.sampleRate = sr;
-    telemetryBuffer_.bufferSizeFrames = static_cast<uint32_t>(nFrames);
+    telemetryBuffer_.bufferSizeFrames = frameCount;
     telemetryBuffer_.isPlaying = playing;
-    telemetryBuffer_.isRecording = isRecording_.load(std::memory_order_relaxed);
+    telemetryBuffer_.isRecording = recording;
     telemetryBuffer_.isLooping = snap ? snap->loopEnabled : false;
     telemetryBuffer_.loopStartSamples = snap ? snap->loopStartSamples : 0;
     telemetryBuffer_.loopEndSamples = snap ? snap->loopEndSamples : 0;
@@ -888,9 +1162,12 @@ void AudioEngine::audioCallback(
     const uint32_t wp = telemetryBuffer_.liveWaveWritePos % kLiveWaveBins;
     telemetryBuffer_.liveWave[wp] = LiveWaveSample{ liveMin, liveMax };
     telemetryBuffer_.liveWaveWritePos = (wp + 1) % kLiveWaveBins;
-    telemetrySeq_.fetch_add(1, std::memory_order_release); // even = stable
 
-    rtEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    std::atomic_thread_fence(std::memory_order_release);
+    telemetrySeq_.fetch_add(1, std::memory_order_relaxed); // even = stable
+
+    // RCU critical section exit
+    rtEpoch_.fetch_add(1, std::memory_order_release);
 }
 
 } // namespace vb

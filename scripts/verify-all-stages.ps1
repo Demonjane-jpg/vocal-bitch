@@ -1,13 +1,21 @@
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$UvExe = "C:\Users\user\AppData\Local\Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe\uv.exe"
+$UvCmd = Get-Command uv -ErrorAction SilentlyContinue
+if ($UvCmd) {
+    $UvExe = $UvCmd.Source
+} else {
+    $UvExe = "C:\Users\user\AppData\Local\Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe\uv.exe"
+}
+if (-not (Test-Path $UvExe)) {
+    throw "uv executable not found on PATH or default WinGet location."
+}
 
 Write-Host "====================================================="
 Write-Host " VOCAL BITCH v1.0.0 - MASTER REGRESSION SUITE (1-6)"
 Write-Host "====================================================="
 
-Write-Host "`n[1/9] C++ Audio Engine Release Build & 24 CTest Suites..."
+Write-Host "`n[1/9] C++ Audio Engine Release Build & CTest Suites..."
 & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build-engine.ps1") -Config Release -Test
 if ($LASTEXITCODE -ne 0) { throw "Engine build/tests failed" }
 

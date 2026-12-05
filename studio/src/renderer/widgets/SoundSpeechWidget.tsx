@@ -3,95 +3,174 @@ import { AudioLines, MessageSquare } from 'lucide-react';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { projectStore } from '../stores/projectStore';
 
+interface StatusMsg {
+  text: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+function parseClampedDur(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 4.0;
+  return Math.max(0.5, Math.min(30.0, n));
+}
+
 export const SoundSpeechWidget: React.FC<WidgetProps> = () => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
   const [sfxPreset, setSfxPreset] = useState('drum_loop');
-  const [sfxDur, setSfxDur] = useState(4.0);
+  const [sfxDurDraft, setSfxDurDraft] = useState('4');
   const [speechText, setSpeechText] = useState('');
   const [speechRate, setSpeechRate] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
+  const [busyMode, setBusyMode] = useState<'sfx' | 'tts' | null>(null);
+  const [status, setStatus] = useState<StatusMsg | null>(null);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
-  const importGeneratedWav = async (label: string, path: string, role: 'instrumental' | 'ad_lib') => {
+  const importGeneratedWav = async (
+    label: string,
+    absolutePath: string,
+    relativePath: string,
+    sourceId: string,
+    role: 'instrumental' | 'ad_lib'
+  ) => {
     if (!window.vbApi) return;
-    const sid = `m6_${Date.now().toString(36)}`;
     const loaded = (await window.vbApi.engineCall('audio.loadSource', {
-      sourceId: sid,
-      filePath: path
-    })) as { frameCount: number; originalSampleRate: number };
-    const trackId = projectStore.addTrack(label, role);
-    projectStore.addAssetAndClip(
-      trackId,
+      sourceId,
+      filePath: absolutePath
+    })) as { frameCount?: number; originalSampleRate?: number } | null;
+
+    const frameCount = loaded?.frameCount ?? 0;
+    if (!Number.isFinite(frameCount) || frameCount <= 0) {
+      throw new Error('Generated WAV contained 0 readable audio frames.');
+    }
+
+    const freshSr = Math.max(1, projectStore.getSnapshot().project.sampleRate || 48000);
+    const origSr =
+      typeof loaded?.originalSampleRate === 'number' && loaded.originalSampleRate > 0
+        ? loaded.originalSampleRate
+        : freshSr;
+
+    projectStore.addTrackWithAssetAndClip(
+      label,
+      role,
       {
-        sourceId: sid,
+        sourceId,
         name: label,
-        relativePath: path,
-        absolutePath: path,
-        sampleRate: projSnap.project.sampleRate || 48000,
-        originalSampleRate: loaded.originalSampleRate,
-        frameCount: loaded.frameCount,
+        relativePath,
+        absolutePath,
+        sampleRate: freshSr,
+        originalSampleRate: origSr,
+        frameCount: Math.round(frameCount),
         isOriginalRecording: false,
         createdAt: new Date().toISOString()
       },
-      0
+      0,
+      label,
+      { armed: false }
     );
   };
 
   const generateSfx = async () => {
-    if (!window.vbApi) return;
-    setBusy(true);
-    setStatus(null);
+    if (!window.vbApi || busyMode) return;
+    const safeDur = parseClampedDur(sfxDurDraft);
+    setSfxDurDraft(String(safeDur));
+    setBusyMode('sfx');
+    setStatus({ text: `Generating '${sfxPreset}' WAV...`, tone: 'info' });
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, `sfx_${sfxPreset}`);
+      const snap = projectStore.getSnapshot();
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(snap.projectDir, 'renders', `sfx_${sfxPreset}`, 'wav')
+        : await window.vbApi.prepareRecordingPath(snap.projectDir, `sfx_${sfxPreset}`);
+
       const res = (await window.vbApi.aiRequest('POST', '/sounds/generate', {
         preset: sfxPreset,
-        duration_sec: sfxDur,
-        tempo_bpm: projSnap.project.tempoBpm || 120,
+        duration_sec: safeDur,
+        tempo_bpm: snap.project.tempoBpm || 120,
         output_path: target.filePath,
         mode: 'procedural_dsp'
-      })) as { accepted: boolean; output_path?: string; message?: string };
-      if (!res.accepted || !res.output_path) {
-        setStatus(res.message || 'Sound generation did not complete.');
+      })) as { accepted?: boolean; output_path?: string; duration_sec?: number; message?: string };
+
+      if (!res?.accepted || !res.output_path) {
+        setStatus({ text: res?.message || 'Sound generation did not complete.', tone: 'error' });
         return;
       }
-      await importGeneratedWav(`Loop/SFX (${sfxPreset})`, res.output_path, 'instrumental');
-      setStatus(`Generated local '${sfxPreset}' WAV (${sfxDur}s) onto new track.`);
+
+      await importGeneratedWav(
+        `Loop/SFX (${sfxPreset})`,
+        res.output_path,
+        target.relativePath,
+        target.sourceId,
+        'instrumental'
+      );
+      const actualDur =
+        typeof res.duration_sec === 'number' && Number.isFinite(res.duration_sec)
+          ? res.duration_sec
+          : safeDur;
+      setStatus({
+        text: `Generated local '${sfxPreset}' WAV (${actualDur.toFixed(1)}s) onto new track.`,
+        tone: 'success'
+      });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Sound synthesis failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Sound synthesis failed.', tone: 'error' });
     } finally {
-      setBusy(false);
+      setBusyMode(null);
     }
   };
 
   const generateSpeech = async () => {
-    if (!window.vbApi || !speechText.trim()) return;
-    setBusy(true);
-    setStatus(null);
+    if (!window.vbApi || !speechText.trim() || busyMode) return;
+    setBusyMode('tts');
+    setStatus({ text: 'Synthesizing offline spoken WAV...', tone: 'info' });
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, 'spoken_tts');
+      const snap = projectStore.getSnapshot();
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(snap.projectDir, 'renders', 'spoken_tts', 'wav')
+        : await window.vbApi.prepareRecordingPath(snap.projectDir, 'spoken_tts');
+
       const res = (await window.vbApi.aiRequest('POST', '/speech/synthesize', {
         text: speechText.trim(),
         output_path: target.filePath,
         rate: speechRate,
         mode: 'system_tts'
-      })) as { accepted: boolean; output_path?: string; message?: string };
-      if (!res.accepted || !res.output_path) {
-        setStatus(res.message || 'Speech synthesis did not complete.');
+      })) as { accepted?: boolean; output_path?: string; duration_sec?: number; message?: string };
+
+      if (!res?.accepted || !res.output_path) {
+        setStatus({ text: res?.message || 'Speech synthesis did not complete.', tone: 'error' });
         return;
       }
-      await importGeneratedWav('Spoken Vocal / Intro', res.output_path, 'ad_lib');
-      setStatus('Synthesized offline spoken WAV onto new vocal track.');
+
+      await importGeneratedWav(
+        'Spoken Vocal / Intro',
+        res.output_path,
+        target.relativePath,
+        target.sourceId,
+        'ad_lib'
+      );
+      const durInfo =
+        typeof res.duration_sec === 'number' && Number.isFinite(res.duration_sec)
+          ? ` (${res.duration_sec.toFixed(1)}s)`
+          : '';
+      setStatus({
+        text: `Synthesized offline spoken WAV${durInfo} onto new vocal track.`,
+        tone: 'success'
+      });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Speech synthesis failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Speech synthesis failed.', tone: 'error' });
     } finally {
-      setBusy(false);
+      setBusyMode(null);
     }
   };
 
+  void projSnap;
+  const busy = busyMode !== null;
+  const statusColor =
+    status?.tone === 'error'
+      ? 'var(--vb-danger)'
+      : status?.tone === 'success'
+      ? 'var(--vb-success)'
+      : 'var(--vb-text-secondary)';
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, fontSize: 12 }}>
       <div
         style={{
           padding: 8,
@@ -104,29 +183,39 @@ export const SoundSpeechWidget: React.FC<WidgetProps> = () => {
         }}
       >
         <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
-          <AudioLines size={14} style={{ color: 'var(--vb-accent-primary)' }} /> SFX & Beat Loop Generator
+          <AudioLines size={14} style={{ color: 'var(--vb-accent-primary)', flexShrink: 0 }} /> SFX & Beat Loop Generator
         </div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          <select className="vb-select" value={sfxPreset} onChange={(e) => setSfxPreset(e.target.value)} style={{ flex: 1 }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <select
+            className="vb-select"
+            value={sfxPreset}
+            onChange={(e) => setSfxPreset(e.target.value)}
+            style={{ flex: 1, minWidth: 140 }}
+          >
             <option value="drum_loop">Tempo-Synced Drum Loop</option>
             <option value="sub_drop">Sub Bass Impact Drop</option>
             <option value="riser">Transition Synth/Noise Riser</option>
             <option value="ambient_drone">Ambient Pad Drone</option>
             <option value="vinyl_crackle">Lo-Fi Vinyl Texture</option>
           </select>
-          <input
-            type="number"
-            className="vb-input"
-            min={1}
-            max={16}
-            value={sfxDur}
-            onChange={(e) => setSfxDur(Number(e.target.value))}
-            style={{ width: 65 }}
-          />
-          <span style={{ alignSelf: 'center', fontSize: 11 }}>s</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <input
+              type="number"
+              className="vb-input"
+              aria-label="Duration in seconds"
+              min={0.5}
+              max={30}
+              step={0.5}
+              value={sfxDurDraft}
+              onChange={(e) => setSfxDurDraft(e.target.value)}
+              onBlur={() => setSfxDurDraft(String(parseClampedDur(sfxDurDraft)))}
+              style={{ width: 68 }}
+            />
+            <span style={{ fontSize: 11 }}>s</span>
+          </div>
         </div>
         <button className="vb-btn vb-btn-primary" disabled={busy} onClick={() => void generateSfx()}>
-          Generate WAV & Add Track
+          {busyMode === 'sfx' ? 'Generating...' : 'Generate WAV & Add Track'}
         </button>
       </div>
 
@@ -142,7 +231,7 @@ export const SoundSpeechWidget: React.FC<WidgetProps> = () => {
         }}
       >
         <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
-          <MessageSquare size={14} style={{ color: 'var(--vb-accent-primary)' }} /> Offline Spoken Tag / Producer Intro
+          <MessageSquare size={14} style={{ color: 'var(--vb-accent-primary)', flexShrink: 0 }} /> Offline Spoken Tag / Producer Intro
         </div>
         <input
           className="vb-input"
@@ -150,7 +239,7 @@ export const SoundSpeechWidget: React.FC<WidgetProps> = () => {
           value={speechText}
           onChange={(e) => setSpeechText(e.target.value)}
         />
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
           <span style={{ fontSize: 11 }}>Rate ({speechRate})</span>
           <input
             type="range"
@@ -159,15 +248,19 @@ export const SoundSpeechWidget: React.FC<WidgetProps> = () => {
             step={1}
             value={speechRate}
             onChange={(e) => setSpeechRate(Number(e.target.value))}
-            style={{ flex: 1 }}
+            style={{ flex: 1, minWidth: 80 }}
           />
-          <button className="vb-btn vb-btn-primary" disabled={busy || !speechText.trim()} onClick={() => void generateSpeech()}>
-            Synthesize Speech
+          <button
+            className="vb-btn vb-btn-primary"
+            disabled={busy || !speechText.trim()}
+            onClick={() => void generateSpeech()}
+          >
+            {busyMode === 'tts' ? 'Synthesizing...' : 'Synthesize Speech'}
           </button>
         </div>
       </div>
 
-      {status && <div style={{ fontSize: 11.5, color: 'var(--vb-text-secondary)' }}>{status}</div>}
+      {status && <div style={{ fontSize: 11.5, color: statusColor }}>{status.text}</div>}
     </div>
   );
 };

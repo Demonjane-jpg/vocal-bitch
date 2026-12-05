@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace vb {
@@ -39,7 +40,7 @@ struct EngineTelemetry {
 
     int64_t loopStartSamples = 0;
     int64_t loopEndSamples = 0;
-    int64_t recordedFrames = 0;
+    uint64_t recordedFrames = 0;
 
     float masterPeakL = 0.0f;
     float masterPeakR = 0.0f;

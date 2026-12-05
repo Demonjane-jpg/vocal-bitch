@@ -8,82 +8,130 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
   const [format, setFormat] = useState<'wav' | 'flac' | 'ogg' | 'mp3'>('wav');
   const [targetLufs, setTargetLufs] = useState<number>(0);
   const [bitDepth, setBitDepth] = useState<16 | 24 | 32>(24);
-  const [sampleRate, setSampleRate] = useState(48000);
+  const [sampleRate, setSampleRate] = useState(() => projectStore.getSnapshot().project.sampleRate || 48000);
   const [channels, setChannels] = useState<1 | 2>(2);
   const [applyDither, setApplyDither] = useState(true);
   const [rangeMode, setRangeMode] = useState<'full' | 'loop'>('full');
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
+  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
+  const safeBaseName = (raw: string) =>
+    (raw || 'VocalBitch_Mix').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+/, '') || 'VocalBitch_Mix';
+
   const handleExport = async () => {
-    if (!window.vbApi) return;
+    if (!window.vbApi || busy) return;
     setStatus(null);
     const p = projSnap.project;
-    const outPath = await window.vbApi.exportWavDialog(p.name || 'VocalBitch_Mix');
-    if (!outPath) return;
+    if (rangeMode === 'loop' && p.loopEndSamples <= p.loopStartSamples) {
+      setStatus({ text: 'Loop range is empty (set Loop End > Loop Start in Transport first).', tone: 'err' });
+      return;
+    }
 
     setBusy(true);
+    let tempWavPath: string | null = null;
     try {
+      const filters =
+        format === 'wav'
+          ? [{ name: 'WAV Audio', extensions: ['wav'] }]
+          : [{ name: `${format.toUpperCase()} Audio`, extensions: [format] }];
+      const pickedPath = await window.vbApi.exportWavDialog(`${safeBaseName(p.name)}.${format}`, filters);
+      if (!pickedPath) return;
+
+      const finalOut =
+        pickedPath.toLowerCase().endsWith(`.${format}`) ? pickedPath : `${pickedPath}.${format}`;
+      const wavTarget =
+        format === 'wav'
+          ? finalOut
+          : `${finalOut}.vb_tmp_${Date.now().toString(36)}.wav`;
+      if (format !== 'wav') tempWavPath = wavTarget;
+
       const res = (await window.vbApi.engineCall('audio.exportMastered', {
-        outputPath: outPath,
+        outputPath: wavTarget,
         sampleRate,
         bitDepth,
         channels,
-        applyDither,
+        applyDither: bitDepth === 16 && applyDither,
         startSample: rangeMode === 'loop' ? p.loopStartSamples : 0,
         endSample: rangeMode === 'loop' ? p.loopEndSamples : -1,
         targetLufs,
-        ceilingDb: p.mastering?.limiter.ceilingDb ?? -1.0
-      })) as { outputPath: string; framesExported: number; durationSeconds: number };
+        ceilingDb: Number.isFinite(p.mastering?.limiter.ceilingDb) ? p.mastering.limiter.ceilingDb : -1.0
+      })) as { outputPath: string; framesExported?: number; durationSeconds?: number };
+
+      const durStr = Number.isFinite(res?.durationSeconds) ? res.durationSeconds!.toFixed(2) : '0.00';
+      const framesStr = Number.isFinite(res?.framesExported) ? res.framesExported!.toLocaleString() : '0';
 
       if (format === 'wav') {
-        setStatus(
-          `Exported ${res.durationSeconds.toFixed(2)}s (${res.framesExported.toLocaleString()} frames) WAV to ${res.outputPath}`
-        );
+        setStatus({
+          text: `Exported ${durStr}s (${framesStr} frames) WAV to ${res.outputPath}`,
+          tone: 'ok'
+        });
       } else {
-        const finalOut = res.outputPath.replace(/\.wav$/i, '') + `.${format}`;
         const tr = (await window.vbApi.aiRequest('POST', '/audio/transcode', {
           input_wav_path: res.outputPath,
           output_path: finalOut,
           format,
+          bit_depth: bitDepth,
           bitrate_kbps: 320,
           metadata: { title: p.songTitle || p.name, artist: p.artist || '' }
-        })) as { ok: boolean; status: string; output_path?: string; message?: string };
+        })) as { ok?: boolean; status?: string; output_path?: string; message?: string };
         if (tr.ok && tr.output_path) {
-          setStatus(`Exported ${res.durationSeconds.toFixed(2)}s ${format.toUpperCase()} to ${tr.output_path}`);
+          setStatus({
+            text: `Exported ${durStr}s ${format.toUpperCase()} to ${tr.output_path}`,
+            tone: 'ok'
+          });
         } else {
-          setStatus(tr.message || `Rendered WAV, but ${format.toUpperCase()} transcoding returned: ${tr.status}`);
+          setStatus({
+            text: tr.message || `${format.toUpperCase()} transcoding returned: ${tr.status ?? 'unknown'}`,
+            tone: 'warn'
+          });
         }
       }
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Export failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Export failed.', tone: 'err' });
     } finally {
+      if (tempWavPath) {
+        await window.vbApi.deleteTempFile?.(tempWavPath).catch(() => undefined);
+      }
       setBusy(false);
     }
   };
 
   const handleBatchExport = async () => {
-    if (!window.vbApi) return;
+    if (!window.vbApi || busy) return;
     setStatus(null);
-    const p = projSnap.project;
-    const picked = await window.vbApi.exportWavDialog(`${p.name || 'VocalBitch'}_Stems`);
-    if (!picked) return;
-    const slash = Math.max(picked.lastIndexOf('\\'), picked.lastIndexOf('/'));
-    const outDir = `${picked.slice(0, slash)}\\${(p.name || 'VocalBitch').replace(/[^a-zA-Z0-9_-]/g, '_')}_Stems`;
-
     setBusy(true);
     try {
+      const p = projSnap.project;
+      let outDir: string | null = null;
+      if (window.vbApi.openDirectoryDialog) {
+        const base = await window.vbApi.openDirectoryDialog('Select Folder for Batch Stem Export');
+        if (!base) return;
+        const sep = base.includes('\\') ? '\\' : '/';
+        const trimmed = base.replace(/[\\/]+$/, '');
+        outDir = `${trimmed}${sep}${safeBaseName(p.name)}_Stems`;
+      } else {
+        const picked = await window.vbApi.exportWavDialog(`${safeBaseName(p.name)}_Stems`);
+        if (!picked) return;
+        const slash = Math.max(picked.lastIndexOf('\\'), picked.lastIndexOf('/'));
+        const parent = slash > 0 ? picked.slice(0, slash) : '.';
+        outDir = `${parent}/${safeBaseName(p.name)}_Stems`;
+      }
+
       const res = (await window.vbApi.engineCall('audio.batchExportStems', {
         outputDir: outDir,
         sampleRate,
         bitDepth,
         targetLufs
-      })) as { outputDir: string; exportedFiles: string[] };
-      setStatus(`Batch exported ${res.exportedFiles.length} WAV files (stems + MASTER.wav) to ${res.outputDir}`);
+      })) as { outputDir: string; exportedFiles?: string[] };
+      const count = Array.isArray(res?.exportedFiles) ? res.exportedFiles.length : 0;
+      setStatus({
+        text: `Batch exported ${count} WAV file(s) (stems + MASTER.wav) to ${res.outputDir}`,
+        tone: 'ok'
+      });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Batch stem export failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Batch stem export failed.', tone: 'err' });
     } finally {
       setBusy(false);
     }
@@ -91,7 +139,7 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 6 }}>
         <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           <span style={{ fontSize: 11, color: 'var(--vb-text-secondary)' }}>Format</span>
           <select
@@ -100,7 +148,7 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
             onChange={(e) => setFormat(e.target.value as 'wav' | 'flac' | 'ogg' | 'mp3')}
           >
             <option value="wav">WAV (PCM / Float)</option>
-            <option value="flac">FLAC (24-bit Lossless)</option>
+            <option value="flac">FLAC (Lossless)</option>
             <option value="ogg">OGG Vorbis</option>
             <option value="mp3">MP3 (320k FFmpeg)</option>
           </select>
@@ -121,7 +169,7 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
         </label>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 6 }}>
         <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           <span style={{ fontSize: 11, color: 'var(--vb-text-secondary)' }}>Bit Depth</span>
           <select
@@ -152,7 +200,7 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
       </div>
 
       {complexity !== 'simple' && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 6 }}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <span style={{ fontSize: 11, color: 'var(--vb-text-secondary)' }}>Channels</span>
             <select
@@ -190,18 +238,39 @@ export const ExportWidget: React.FC<WidgetProps> = ({ complexity }) => {
         </label>
       )}
 
-      <div style={{ display: 'flex', gap: 6 }}>
-        <button className="vb-btn vb-btn-primary" disabled={busy} onClick={() => void handleExport()} style={{ flex: 1 }}>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+        <button
+          className="vb-btn vb-btn-primary"
+          disabled={busy}
+          onClick={() => void handleExport()}
+          style={{ flex: '1 1 160px' }}
+        >
           <Download size={14} /> {busy ? `Rendering ${format.toUpperCase()}...` : `Export ${format.toUpperCase()} Mixdown`}
         </button>
-        <button className="vb-btn" disabled={busy} onClick={() => void handleBatchExport()} title="Render every active track stem + MASTER.wav">
+        <button
+          className="vb-btn"
+          disabled={busy}
+          onClick={() => void handleBatchExport()}
+          title="Render every active track stem + MASTER.wav"
+        >
           Batch Stems
         </button>
       </div>
 
       {status && (
-        <div style={{ fontSize: 11.5, color: 'var(--vb-text-secondary)', wordBreak: 'break-word' }}>
-          {status}
+        <div
+          style={{
+            fontSize: 11.5,
+            wordBreak: 'break-word',
+            color:
+              status.tone === 'err'
+                ? 'var(--vb-danger)'
+                : status.tone === 'ok'
+                ? 'var(--vb-success)'
+                : 'var(--vb-warning)'
+          }}
+        >
+          {status.text}
         </div>
       )}
     </div>

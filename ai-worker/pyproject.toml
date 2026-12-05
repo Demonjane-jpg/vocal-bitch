@@ -1,6 +1,6 @@
 [project]
 name = "vb-ai-worker"
-version = "0.1.0"
+version = "1.0.0"
 description = "Isolated local AI hardware telemetry, model manager, and generative inference worker for Vocal Bitch"
 requires-python = ">=3.12,<3.13"
 dependencies = [

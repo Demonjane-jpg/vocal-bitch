@@ -3,6 +3,13 @@ import { CheckCircle2, Circle, Music2 } from 'lucide-react';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { projectStore } from '../stores/projectStore';
 
+interface StatusMsg {
+  text: string;
+  tone: 'success' | 'error';
+}
+
+const CHECKLIST_STORAGE_KEY = 'vb_practice_checklist_v1';
+
 const ROOT_NOTES = [
   { label: 'A3', midi: 57 },
   { label: 'B3', midi: 59 },
@@ -15,68 +22,126 @@ const ROOT_NOTES = [
 
 const GUIDED_CHECKLIST = [
   '1. Configure Audio Setup & test latency (< 15 ms).',
-  '2. Run a 30-second vocal warm-up scale below.',
+  '2. Run a quick vocal warm-up scale below (enable Loop to repeat).',
   '3. Record 2–3 lead takes targeting -12 to -6 dBFS peaks.',
   '4. Open Takes & Comping + Pitch Editor to refine pitch & phrasing.',
   '5. Polish tone in Effects Rack, balance Master LUFS (-14), & Export.'
 ];
 
+function parseClampedBpm(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 105;
+  return Math.max(50, Math.min(180, Math.round(n)));
+}
+
+function loadSavedChecklist(): Record<number, boolean> {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(CHECKLIST_STORAGE_KEY) : null;
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<number, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
 export const VocalPracticeWidget: React.FC<WidgetProps> = () => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
   const [pattern, setPattern] = useState('five_tone');
   const [rootMidi, setRootMidi] = useState(60);
-  const [tempoBpm, setTempoBpm] = useState(105);
-  const [checked, setChecked] = useState<Record<number, boolean>>({});
+  const [tempoDraft, setTempoDraft] = useState('105');
+  const [checked, setChecked] = useState<Record<number, boolean>>(() => loadSavedChecklist());
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
+  const [status, setStatus] = useState<StatusMsg | null>(null);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
+  const toggleStep = (idx: number) => {
+    setChecked((prev) => {
+      const next = { ...prev, [idx]: !prev[idx] };
+      try {
+        localStorage.setItem(CHECKLIST_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota/privacy errors
+      }
+      return next;
+    });
+  };
+
   const generateWarmup = async () => {
-    if (!window.vbApi) return;
+    if (!window.vbApi || busy) return;
+    const safeBpm = parseClampedBpm(tempoDraft);
+    setTempoDraft(String(safeBpm));
     setBusy(true);
     setStatus(null);
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, 'warmup_guide');
+      const snap = projectStore.getSnapshot();
+      const targetSr = Math.max(1, snap.project.sampleRate || 48000);
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(snap.projectDir, 'renders', 'warmup_guide', 'wav')
+        : await window.vbApi.prepareRecordingPath(snap.projectDir, 'warmup_guide');
+
       const res = (await window.vbApi.engineCall('vocal.generateWarmupWav', {
         rootMidi,
         pattern,
-        tempoBpm,
-        sampleRate: projSnap.project.sampleRate || 48000,
+        tempoBpm: safeBpm,
+        sampleRate: targetSr,
         outputPath: target.filePath
-      })) as { outputPath: string; frameCount: number };
+      })) as { outputPath?: string; frameCount?: number };
 
-      await window.vbApi.engineCall('audio.loadSource', {
+      const outPath = res?.outputPath || target.filePath;
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
         sourceId: target.sourceId,
-        filePath: res.outputPath
-      });
+        filePath: outPath
+      })) as { frameCount?: number; originalSampleRate?: number } | null;
 
-      const trackId = projectStore.addTrack(`Warm-Up (${pattern})`, 'reference');
-      projectStore.addAssetAndClip(
-        trackId,
+      const freshSr = Math.max(1, projectStore.getSnapshot().project.sampleRate || 48000);
+      const frameCount =
+        typeof loaded?.frameCount === 'number' && loaded.frameCount > 0
+          ? Math.round(loaded.frameCount)
+          : Math.max(1, Math.round(res?.frameCount ?? freshSr));
+      const origSr =
+        typeof loaded?.originalSampleRate === 'number' && loaded.originalSampleRate > 0
+          ? loaded.originalSampleRate
+          : targetSr;
+
+      // Use 'instrumental' (NOT 'reference') so the warm-up scale plays audibly during normal playback!
+      projectStore.addTrackWithAssetAndClip(
+        `Warm-Up (${pattern})`,
+        'instrumental',
         {
           sourceId: target.sourceId,
           name: `Warm-Up ${pattern}`,
           relativePath: target.relativePath,
-          absolutePath: res.outputPath,
-          sampleRate: projSnap.project.sampleRate || 48000,
-          originalSampleRate: projSnap.project.sampleRate || 48000,
-          frameCount: res.frameCount,
+          absolutePath: outPath,
+          sampleRate: freshSr,
+          originalSampleRate: origSr,
+          frameCount,
           isOriginalRecording: false,
           createdAt: new Date().toISOString()
         },
-        0
+        0,
+        `Warm-Up ${pattern}`,
+        { armed: false }
       );
-      setStatus('Generated playable warm-up guide track — press Play and sing along!');
+      setStatus({
+        text: `Generated playable warm-up guide track (${(frameCount / freshSr).toFixed(1)}s @ ${safeBpm} BPM) — press Play and sing along!`,
+        tone: 'success'
+      });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Warm-up synthesis failed.');
+      setStatus({
+        text: e instanceof Error ? e.message : 'Warm-up synthesis failed.',
+        tone: 'error'
+      });
     } finally {
       setBusy(false);
     }
   };
 
+  void projSnap;
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: '100%', fontSize: 12 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: '100%', minWidth: 0, fontSize: 12 }}>
       <div
         style={{
           padding: 8,
@@ -89,39 +154,67 @@ export const VocalPracticeWidget: React.FC<WidgetProps> = () => {
         }}
       >
         <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
-          <Music2 size={14} style={{ color: 'var(--vb-accent-primary)' }} /> Vocal Warm-Up Scale Synthesizer
+          <Music2 size={14} style={{ color: 'var(--vb-accent-primary)', flexShrink: 0 }} /> Vocal Warm-Up Scale Synthesizer
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 80px 80px', gap: 6 }}>
-          <select className="vb-select" value={pattern} onChange={(e) => setPattern(e.target.value)}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <select
+            className="vb-select"
+            aria-label="Scale pattern"
+            value={pattern}
+            onChange={(e) => setPattern(e.target.value)}
+            style={{ flex: 1, minWidth: 150 }}
+          >
             <option value="five_tone">5-Tone Vocal Scale (1-2-3-4-5-4-3-2-1)</option>
             <option value="major_scale">Full Major Scale</option>
             <option value="minor_scale">Natural Minor Scale</option>
             <option value="octave_arpeggio">Octave Arpeggio (1-3-5-8)</option>
           </select>
-          <select className="vb-select" value={rootMidi} onChange={(e) => setRootMidi(Number(e.target.value))}>
+          <select
+            className="vb-select"
+            aria-label="Root note"
+            value={rootMidi}
+            onChange={(e) => setRootMidi(Number(e.target.value))}
+            style={{ width: 72 }}
+          >
             {ROOT_NOTES.map((r) => (
               <option key={r.midi} value={r.midi}>
                 {r.label}
               </option>
             ))}
           </select>
-          <input
-            type="number"
-            className="vb-input"
-            min={50}
-            max={180}
-            value={tempoBpm}
-            onChange={(e) => setTempoBpm(Number(e.target.value))}
-          />
+          <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+            <span>BPM</span>
+            <input
+              type="number"
+              className="vb-input"
+              aria-label="Warm-up tempo in BPM"
+              title="Tempo in BPM (50–180)"
+              min={50}
+              max={180}
+              value={tempoDraft}
+              onChange={(e) => setTempoDraft(e.target.value)}
+              onBlur={() => setTempoDraft(String(parseClampedBpm(tempoDraft)))}
+              style={{ width: 64 }}
+            />
+          </label>
         </div>
         <button className="vb-btn vb-btn-primary" disabled={busy} onClick={() => void generateWarmup()}>
           {busy ? 'Synthesizing...' : 'Generate Warm-Up Guide Track'}
         </button>
       </div>
 
-      {status && <div style={{ fontSize: 11.5, color: 'var(--vb-success)' }}>{status}</div>}
+      {status && (
+        <div
+          style={{
+            fontSize: 11.5,
+            color: status.tone === 'error' ? 'var(--vb-danger)' : 'var(--vb-success)'
+          }}
+        >
+          {status.text}
+        </div>
+      )}
 
-      <div className="vb-scroll" style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <div className="vb-scroll" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
         <div style={{ fontWeight: 700 }}>Guided Beginner Song Workflow</div>
         {GUIDED_CHECKLIST.map((step, idx) => {
           const done = Boolean(checked[idx]);
@@ -129,7 +222,7 @@ export const VocalPracticeWidget: React.FC<WidgetProps> = () => {
             <button
               key={idx}
               className="vb-btn"
-              onClick={() => setChecked((prev) => ({ ...prev, [idx]: !prev[idx] }))}
+              onClick={() => toggleStep(idx)}
               style={{
                 justifyContent: 'flex-start',
                 textAlign: 'left',

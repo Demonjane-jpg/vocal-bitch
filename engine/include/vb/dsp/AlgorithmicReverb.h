@@ -27,7 +27,7 @@ public:
     static constexpr size_t kNumCombs = 8;
     static constexpr size_t kNumAllpass = 4;
 
-    void prepare(uint32_t sampleRate) noexcept;
+    void prepare(uint32_t sampleRate);
     void reset() noexcept;
     void setParams(const AlgorithmicReverbParams& params) noexcept;
     void processBlock(float* interleavedStereo, size_t frameCount) noexcept;

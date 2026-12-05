@@ -1,12 +1,34 @@
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import type { AiHardwareTelemetry } from '../shared/ipcTypes';
 
+function formatApiErrorDetail(parsed: unknown, statusCode: number): string {
+  if (parsed && typeof parsed === 'object' && 'detail' in parsed) {
+    const d = (parsed as { detail: unknown }).detail;
+    if (typeof d === 'string' && d.trim()) return d;
+    if (Array.isArray(d)) {
+      const parts = d.map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const rec = item as { loc?: unknown[]; msg?: unknown };
+          const loc = Array.isArray(rec.loc) ? rec.loc.join('.') : '';
+          const msg = typeof rec.msg === 'string' ? rec.msg : JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(item);
+      });
+      if (parts.length > 0) return parts.join('; ');
+    }
+  }
+  return `AI worker HTTP ${statusCode}`;
+}
+
 export class AiWorkerSupervisor {
   private proc: ChildProcess | null = null;
+  private startPromise: Promise<boolean> | null = null;
   private port = 0;
   private token = '';
 
@@ -43,12 +65,21 @@ export class AiWorkerSupervisor {
     return '';
   }
 
-  public async startIfAvailable(): Promise<boolean> {
-    if (this.proc && this.port > 0) return true;
+  public startIfAvailable(): Promise<boolean> {
+    if (this.proc && this.port > 0) return Promise.resolve(true);
+    if (this.startPromise) return this.startPromise;
+    this.startPromise = this.startInternal().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  private async startInternal(): Promise<boolean> {
     const pyExe = this.resolvePythonExe();
     const srcDir = this.resolveAiWorkerSrc();
     if (!pyExe || !srcDir) return false;
 
+    let spawned: ChildProcess | null = null;
     try {
       const ready = await new Promise<{ port: number; token: string }>((resolve, reject) => {
         const child = spawn(pyExe, ['-m', 'vb_ai.server'], {
@@ -57,6 +88,7 @@ export class AiWorkerSupervisor {
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true
         });
+        spawned = child;
         this.proc = child;
         let buf = '';
         let settled = false;
@@ -65,23 +97,54 @@ export class AiWorkerSupervisor {
             settled = true;
             reject(new Error('vb-ai-worker startup timeout'));
           }
-        }, 12000);
+        }, 15000);
 
         child.stdout?.on('data', (chunk: Buffer) => {
+          if (settled) return; // Drain stdout after ready without unbounded buffering
           buf += chunk.toString('utf8');
-          const nl = buf.indexOf('\n');
-          if (nl >= 0 && !settled) {
+          if (buf.length > 262144) {
+            buf = buf.slice(-65536);
+          }
+          let nl = buf.indexOf('\n');
+          while (nl >= 0) {
             const line = buf.slice(0, nl).trim();
-            try {
-              const obj = JSON.parse(line);
-              if (obj.ready && obj.port && obj.token) {
-                settled = true;
-                clearTimeout(timer);
-                resolve({ port: Number(obj.port), token: String(obj.token) });
+            buf = buf.slice(nl + 1);
+            if (line.length > 0 && !settled) {
+              try {
+                const obj = JSON.parse(line);
+                if (obj && obj.ready && Number(obj.port) > 0 && typeof obj.token === 'string' && obj.token) {
+                  settled = true;
+                  buf = '';
+                  clearTimeout(timer);
+                  resolve({ port: Number(obj.port), token: obj.token });
+                  return;
+                }
+              } catch {
+                // Ignore non-JSON log lines printed before readiness banner
               }
-            } catch {
-              // continue
             }
+            nl = buf.indexOf('\n');
+          }
+        });
+
+        // Always drain stderr so child process pipe buffer never fills and deadlocks
+        child.stderr?.on('data', (chunk: Buffer) => {
+          const msg = chunk.toString('utf8').trim();
+          if (msg && process.env.NODE_ENV === 'development') {
+            console.error('[vb-ai-worker stderr]', msg);
+          }
+        });
+
+        child.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+          if (this.proc === child) {
+            this.port = 0;
+            this.token = '';
+            this.proc = null;
           }
         });
 
@@ -91,11 +154,17 @@ export class AiWorkerSupervisor {
             clearTimeout(timer);
             reject(new Error('vb-ai-worker exited early'));
           }
-          this.port = 0;
-          this.proc = null;
+          if (this.proc === child) {
+            this.port = 0;
+            this.token = '';
+            this.proc = null;
+          }
         });
       });
 
+      if (this.proc !== spawned) {
+        return false;
+      }
       this.port = ready.port;
       this.token = ready.token;
       return true;
@@ -108,32 +177,32 @@ export class AiWorkerSupervisor {
   public async getHardwareTelemetry(): Promise<AiHardwareTelemetry> {
     if (this.port > 0) {
       try {
-        const data = await this.httpGetJson('/hardware');
+        const data = (await this.request('GET', '/hardware', undefined, 5000)) as Record<string, unknown>;
         return {
           available: true,
           workerOnline: true,
-          cpuPercent: Number(data.cpu_percent ?? 0),
-          ramUsedGb: Number(data.ram_used_gb ?? 0),
-          ramTotalGb: Number(data.ram_total_gb ?? 0),
+          cpuPercent: Number.isFinite(Number(data.cpu_percent)) ? Number(data.cpu_percent) : 0,
+          ramUsedGb: Number.isFinite(Number(data.ram_used_gb)) ? Number(data.ram_used_gb) : 0,
+          ramTotalGb: Number.isFinite(Number(data.ram_total_gb)) ? Number(data.ram_total_gb) : 0,
           cudaAvailable: Boolean(data.cuda_available),
           gpuName: data.gpu_name ? String(data.gpu_name) : null,
-          vramUsedMb: data.vram_used_mb != null ? Number(data.vram_used_mb) : null,
-          vramTotalMb: data.vram_total_mb != null ? Number(data.vram_total_mb) : null,
-          gpuUtilPercent: data.gpu_util_percent != null ? Number(data.gpu_util_percent) : null,
-          gpuTempC: data.gpu_temp_c != null ? Number(data.gpu_temp_c) : null
+          vramUsedMb: data.vram_used_mb != null && Number.isFinite(Number(data.vram_used_mb)) ? Number(data.vram_used_mb) : null,
+          vramTotalMb: data.vram_total_mb != null && Number.isFinite(Number(data.vram_total_mb)) ? Number(data.vram_total_mb) : null,
+          gpuUtilPercent: data.gpu_util_percent != null && Number.isFinite(Number(data.gpu_util_percent)) ? Number(data.gpu_util_percent) : null,
+          gpuTempC: data.gpu_temp_c != null && Number.isFinite(Number(data.gpu_temp_c)) ? Number(data.gpu_temp_c) : null
         };
       } catch {
         // Fallback to honest offline OS metrics below
       }
     }
 
-    const totalGb = Number((os.totalmem() / (1024 ** 3)).toFixed(2));
-    const freeGb = Number((os.freemem() / (1024 ** 3)).toFixed(2));
+    const totalGb = Number((os.totalmem() / 1024 ** 3).toFixed(2));
+    const freeGb = Number((os.freemem() / 1024 ** 3).toFixed(2));
     return {
       available: false,
       workerOnline: false,
       cpuPercent: 0,
-      ramUsedGb: Number((totalGb - freeGb).toFixed(2)),
+      ramUsedGb: Number(Math.max(0, totalGb - freeGb).toFixed(2)),
       ramTotalGb: totalGb,
       cudaAvailable: false,
       gpuName: null,
@@ -145,11 +214,12 @@ export class AiWorkerSupervisor {
     };
   }
 
-  private httpGetJson(urlPath: string): Promise<Record<string, unknown>> {
-    return this.request('GET', urlPath) as Promise<Record<string, unknown>>;
-  }
-
-  public async request(method: 'GET' | 'POST' | 'DELETE', urlPath: string, body?: unknown): Promise<unknown> {
+  public async request(
+    method: 'GET' | 'POST' | 'DELETE',
+    urlPath: string,
+    body?: unknown,
+    timeoutMs?: number
+  ): Promise<unknown> {
     if (this.port <= 0) {
       const started = await this.startIfAvailable();
       if (!started || this.port <= 0) {
@@ -157,41 +227,57 @@ export class AiWorkerSupervisor {
       }
     }
 
-    const payload = body !== undefined ? JSON.stringify(body) : undefined;
+    const activePort = this.port;
+    const activeToken = this.token;
+    const effectiveTimeout = timeoutMs ?? (method === 'POST' ? 120000 : 20000);
+    const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : undefined;
+
     return new Promise((resolve, reject) => {
       const req = http.request(
         {
           hostname: '127.0.0.1',
-          port: this.port,
+          port: activePort,
           path: urlPath,
           method,
           headers: {
-            Authorization: `Bearer ${this.token}`,
-            ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {})
+            Authorization: `Bearer ${activeToken}`,
+            ...(payload
+              ? { 'Content-Type': 'application/json', 'Content-Length': payload.byteLength }
+              : {})
           },
-          timeout: 15000
+          timeout: effectiveTimeout
         },
         (res) => {
-          let respBody = '';
-          res.on('data', (c) => (respBody += c));
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('error', reject);
           res.on('end', () => {
-            try {
-              const parsed = JSON.parse(respBody || '{}');
-              if (res.statusCode && res.statusCode >= 400) {
-                reject(new Error(parsed.detail || `AI worker HTTP ${res.statusCode}`));
-              } else {
-                resolve(parsed);
+            const rawText = Buffer.concat(chunks).toString('utf8');
+            const status = res.statusCode ?? 500;
+            let parsed: unknown = {};
+            if (rawText.trim().length > 0) {
+              try {
+                parsed = JSON.parse(rawText);
+              } catch {
+                if (status >= 400) {
+                  reject(new Error(`AI worker HTTP ${status}: ${rawText.slice(0, 240)}`));
+                  return;
+                }
+                reject(new Error('AI worker returned invalid JSON response.'));
+                return;
               }
-            } catch (e) {
-              reject(e);
+            }
+            if (status >= 400) {
+              reject(new Error(formatApiErrorDetail(parsed, status)));
+            } else {
+              resolve(parsed);
             }
           });
         }
       );
       req.on('error', reject);
       req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('AI worker request timeout'));
+        req.destroy(new Error(`AI worker request timed out after ${Math.round(effectiveTimeout / 1000)}s`));
       });
       if (payload) req.write(payload);
       req.end();
@@ -199,10 +285,22 @@ export class AiWorkerSupervisor {
   }
 
   public stop(): void {
-    if (this.proc && !this.proc.killed) {
-      this.proc.kill();
-    }
+    const child = this.proc;
     this.proc = null;
     this.port = 0;
+    this.token = '';
+    if (child && !child.killed) {
+      const pid = child.pid;
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      if (process.platform === 'win32' && pid) {
+        execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {
+          // best-effort tree cleanup
+        });
+      }
+    }
   }
 }

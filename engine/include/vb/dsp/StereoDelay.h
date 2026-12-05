@@ -20,7 +20,7 @@ struct StereoDelayParams {
 
 class StereoDelay {
 public:
-    void prepare(uint32_t sampleRate) noexcept;
+    void prepare(uint32_t sampleRate);
     void reset() noexcept;
     void setParams(const StereoDelayParams& params) noexcept;
     void processBlock(float* interleavedStereo, size_t frameCount) noexcept;
@@ -31,6 +31,9 @@ private:
     std::vector<float> bufL_;
     std::vector<float> bufR_;
     size_t writeIdx_ = 0;
+    float smoothedDelayL_ = 0.0f;
+    float smoothedDelayR_ = 0.0f;
+    bool delayInit_ = false;
     BiquadFilter fbLowCut_;
     BiquadFilter fbHighCut_;
 };

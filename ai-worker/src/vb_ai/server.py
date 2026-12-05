@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
+import hmac
 import json
 import secrets
 import socket
-from typing import Optional
+from typing import Callable, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import uvicorn
 
+from . import __version__
 from .backends.audio_export import transcode_audio
 from .backends.lyric_tools import analyze_lyrics
 from .backends.music_router import (
@@ -25,7 +29,7 @@ from .backends.sound_and_speech import (
     generate_sound_effect,
     synthesize_speech,
 )
-from .backends.stem_separator import separate_stems
+from .backends.stem_separator import separate_stems_async
 from .downloader import remove_installed_model, start_model_download
 from .hardware import probe_hardware
 from .job_queue import JobQueue
@@ -39,130 +43,138 @@ from .voice_profiles import (
 )
 
 
+def _key_err_msg(exc: KeyError) -> str:
+    return str(exc.args[0]) if exc.args else str(exc)
+
+
 class DownloadBody(BaseModel):
     acknowledge_non_commercial: bool = False
 
 
 class LyricsAnalyzeBody(BaseModel):
-    lyrics: str
+    lyrics: str = Field(max_length=200000)
 
 
 class SongGenerateBody(BaseModel):
-    model_id: str
-    prompt: str
-    lyrics: str = ""
-    negative_prompt: str = ""
-    duration_sec: int = 120
-    tempo_bpm: float = 120.0
-    musical_key: str = "C Minor"
-    seed: Optional[int] = None
+    model_id: str = Field(min_length=1, max_length=128)
+    prompt: str = Field(min_length=1, max_length=8000)
+    lyrics: str = Field(default="", max_length=100000)
+    negative_prompt: str = Field(default="", max_length=4000)
+    duration_sec: int = Field(default=120, ge=5, le=600)
+    tempo_bpm: float = Field(default=120.0, ge=20.0, le=300.0, allow_inf_nan=False)
+    musical_key: str = Field(default="C Minor", max_length=64)
+    seed: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
     acknowledge_non_commercial: bool = False
 
 
 class VoiceProfileCreateBody(BaseModel):
-    name: str
-    style_variant: str = "natural"
+    name: str = Field(min_length=1, max_length=128)
+    style_variant: str = Field(default="natural", max_length=64)
     consent_confirmed: bool = False
-    owner_declaration: str = ""
-    reference_wav_path: Optional[str] = None
+    owner_declaration: str = Field(default="", max_length=2000)
+    reference_wav_path: Optional[str] = Field(default=None, max_length=4096)
     tags: Optional[list[str]] = None
 
 
 class AnalyzeReferenceBody(BaseModel):
-    wav_path: str
+    wav_path: str = Field(min_length=1, max_length=4096)
 
 
 class VoiceConvertBody(BaseModel):
-    source_wav_path: str
-    target_id: str
-    model_id: str = "seed-vc-singing"
-    pitch_shift_semitones: int = 0
+    source_wav_path: str = Field(min_length=1, max_length=4096)
+    target_id: str = Field(min_length=1, max_length=128)
+    model_id: str = Field(default="seed-vc-singing", min_length=1, max_length=128)
+    pitch_shift_semitones: int = Field(default=0, ge=-24, le=24)
+    acknowledge_non_commercial: bool = False
 
 
 class StemSeparateBody(BaseModel):
-    source_wav_path: str
-    output_dir: str
-    mode: str = "dsp_fast"
+    source_wav_path: str = Field(min_length=1, max_length=4096)
+    output_dir: str = Field(min_length=1, max_length=4096)
+    mode: str = Field(default="dsp_fast", max_length=32)
 
 
 class TranscodeAudioBody(BaseModel):
-    input_wav_path: str
-    output_path: str
-    format: str
-    bitrate_kbps: int = 320
+    input_wav_path: str = Field(min_length=1, max_length=4096)
+    output_path: str = Field(min_length=1, max_length=4096)
+    format: str = Field(min_length=1, max_length=16)
+    bitrate_kbps: int = Field(default=320, ge=32, le=1411)
+    bit_depth: int = Field(default=24, ge=16, le=32)
     metadata: Optional[dict[str, str]] = None
 
 
 class ExtendSongBody(BaseModel):
-    model_id: str = "acestep-v15-xl-turbo"
-    source_wav_path: str
-    direction: str = "append"
-    duration_sec: int = 30
-    prompt: str = ""
-    lyrics: str = ""
+    model_id: str = Field(default="acestep-v15-xl-turbo", min_length=1, max_length=128)
+    source_wav_path: str = Field(min_length=1, max_length=4096)
+    direction: Literal["append", "prepend"] = "append"
+    duration_sec: int = Field(default=30, ge=1, le=300)
+    prompt: str = Field(default="", max_length=4000)
+    lyrics: str = Field(default="", max_length=100000)
     acknowledge_non_commercial: bool = False
 
 
 class InpaintSectionBody(BaseModel):
-    model_id: str = "acestep-v15-xl-turbo"
-    source_wav_path: str
-    start_sec: float
-    end_sec: float
-    prompt: str = ""
-    lyrics: str = ""
+    model_id: str = Field(default="acestep-v15-xl-turbo", min_length=1, max_length=128)
+    source_wav_path: str = Field(min_length=1, max_length=4096)
+    start_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    end_sec: float = Field(gt=0.0, allow_inf_nan=False)
+    prompt: str = Field(default="", max_length=4000)
+    lyrics: str = Field(default="", max_length=100000)
     acknowledge_non_commercial: bool = False
 
 
 class CoverRemixBody(BaseModel):
-    model_id: str = "acestep-v15-xl-turbo"
-    source_wav_path: str
-    style_strength: float = 0.65
-    prompt: str = ""
-    lyrics: str = ""
+    model_id: str = Field(default="acestep-v15-xl-turbo", min_length=1, max_length=128)
+    source_wav_path: str = Field(min_length=1, max_length=4096)
+    style_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
+    prompt: str = Field(default="", max_length=4000)
+    lyrics: str = Field(default="", max_length=100000)
     acknowledge_non_commercial: bool = False
 
 
 class LoraCreateBody(BaseModel):
-    name: str
-    base_model_id: str = "acestep-v15-xl-sft"
+    name: str = Field(min_length=1, max_length=128)
+    base_model_id: str = Field(default="acestep-v15-xl-sft", min_length=1, max_length=128)
     rights_confirmed: bool = False
-    owner_declaration: str = ""
+    owner_declaration: str = Field(default="", max_length=2000)
     style_tags: Optional[list[str]] = None
 
 
 class LoraAuditDatasetBody(BaseModel):
-    wav_paths: list[str]
+    wav_paths: list[str] = Field(min_length=1, max_length=2000)
 
 
 class LoraTrainBody(BaseModel):
-    epochs: int = 10
-    rank: int = 16
-    learning_rate: float = 1e-4
+    epochs: int = Field(default=10, ge=1, le=500)
+    rank: int = Field(default=16, ge=1, le=256)
+    learning_rate: float = Field(default=1e-4, gt=0.0, le=1.0, allow_inf_nan=False)
+    acknowledge_non_commercial: bool = False
 
 
 class ProducerChatBody(BaseModel):
-    message: str
+    message: str = Field(min_length=1, max_length=8000)
     project_context: Optional[dict] = None
 
 
 class SoundGenerateBody(BaseModel):
-    preset: str = "drum_loop"
-    duration_sec: float = 4.0
-    tempo_bpm: float = 120.0
-    output_path: str
-    mode: str = "procedural_dsp"
+    preset: str = Field(default="drum_loop", max_length=64)
+    duration_sec: float = Field(default=4.0, gt=0.0, le=30.0, allow_inf_nan=False)
+    tempo_bpm: float = Field(default=120.0, gt=0.0, le=300.0, allow_inf_nan=False)
+    output_path: str = Field(min_length=1, max_length=4096)
+    mode: str = Field(default="procedural_dsp", max_length=32)
+    seed: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
 
 
 class SpeechSynthesizeBody(BaseModel):
-    text: str
-    output_path: str
-    rate: int = 0
-    mode: str = "system_tts"
+    text: str = Field(min_length=1, max_length=20000)
+    output_path: str = Field(min_length=1, max_length=4096)
+    rate: int = Field(default=0, ge=-10, le=10)
+    mode: str = Field(default="system_tts", max_length=32)
 
 
 class VisualTimelineBody(BaseModel):
-    wav_path: str
-    lyrics_text: str = ""
+    wav_path: str = Field(min_length=1, max_length=4096)
+    lyrics_text: str = Field(default="", max_length=200000)
 
 
 def create_app(
@@ -170,21 +182,46 @@ def create_app(
     model_manager: ModelManager | None = None,
     profile_manager: VoiceProfileManager | None = None,
     lora_manager: LoraManager | None = None,
+    on_ready: Optional[Callable[[], None]] = None,
 ) -> FastAPI:
-    app = FastAPI(title="Vocal Bitch Local AI Worker", version="0.6.0")
+    if not isinstance(expected_token, str) or not expected_token.strip():
+        raise ValueError("expected_token must be a non-empty string.")
+    expected_header_bytes = f"Bearer {expected_token}".encode("utf-8")
+
     mgr = model_manager or ModelManager()
     profiles = profile_manager or VoiceProfileManager()
     loras = lora_manager or LoraManager()
     producer = ProducerAgent()
     jobs = JobQueue()
 
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if on_ready is not None:
+            on_ready()
+        try:
+            yield
+        finally:
+            await jobs.shutdown()
+
+    app = FastAPI(
+        title="Vocal Bitch Local AI Worker",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+
     def require_auth(authorization: Optional[str] = Header(default=None)) -> None:
-        if not authorization or authorization != f"Bearer {expected_token}":
+        if not authorization:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        auth_bytes = authorization.encode("utf-8")
+        if not hmac.compare_digest(auth_bytes, expected_header_bytes):
             raise HTTPException(status_code=401, detail="Unauthorized")
 
     @app.get("/health")
-    def health(_: None = Depends(require_auth)) -> dict:
-        return {"ok": True, "version": "0.6.0"}
+    async def health(_: None = Depends(require_auth)) -> dict:
+        return {"ok": True, "version": __version__}
 
     @app.get("/hardware")
     def hardware(_: None = Depends(require_auth)) -> dict:
@@ -201,7 +238,7 @@ def create_app(
         return {"models_dir": str(mgr.models_dir), "models": items}
 
     @app.post("/models/{model_id}/download")
-    def download_model(model_id: str, body: DownloadBody, _: None = Depends(require_auth)) -> dict:
+    async def download_model(model_id: str, body: DownloadBody, _: None = Depends(require_auth)) -> dict:
         try:
             rec = start_model_download(mgr, jobs, model_id, body.acknowledge_non_commercial)
             return {"job_id": rec.id, "status": rec.status.value}
@@ -209,18 +246,27 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.delete("/models/{model_id}")
-    def delete_model(model_id: str, _: None = Depends(require_auth)) -> dict:
-        removed = remove_installed_model(mgr, model_id)
-        return {"removed": removed}
+    async def delete_model(model_id: str, _: None = Depends(require_auth)) -> dict:
+        try:
+            removed = await asyncio.to_thread(remove_installed_model, mgr, model_id, jobs)
+            return {"removed": removed}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_key_err_msg(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to remove model directory: {exc}") from exc
 
     @app.post("/lyrics/analyze")
     def lyrics_analyze(body: LyricsAnalyzeBody, _: None = Depends(require_auth)) -> dict:
         return analyze_lyrics(body.lyrics)
 
     @app.post("/generate/song")
-    def generate_song(body: SongGenerateBody, _: None = Depends(require_auth)) -> dict:
+    async def generate_song(body: SongGenerateBody, _: None = Depends(require_auth)) -> dict:
         req = SongGenerationRequest(
             model_id=body.model_id,
             prompt=body.prompt,
@@ -232,21 +278,26 @@ def create_app(
             seed=body.seed,
             acknowledge_non_commercial=body.acknowledge_non_commercial,
         )
-        return submit_song_generation(mgr, jobs, req)
+        try:
+            # Pre-check installed state off-loop; submit_song_generation itself attaches onto running loop.
+            await asyncio.to_thread(mgr.is_installed, req.model_id)
+            return submit_song_generation(mgr, jobs, req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/jobs")
-    def list_jobs(_: None = Depends(require_auth)) -> dict:
+    async def list_jobs(_: None = Depends(require_auth)) -> dict:
         return {"jobs": jobs.list_jobs()}
 
     @app.get("/jobs/{job_id}")
-    def get_job(job_id: str, _: None = Depends(require_auth)) -> dict:
+    async def get_job(job_id: str, _: None = Depends(require_auth)) -> dict:
         job = jobs.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         return job
 
     @app.post("/jobs/{job_id}/cancel")
-    def cancel_job(job_id: str, _: None = Depends(require_auth)) -> dict:
+    async def cancel_job(job_id: str, _: None = Depends(require_auth)) -> dict:
         return {"cancelled": jobs.cancel(job_id)}
 
     @app.get("/voice-profiles")
@@ -272,6 +323,8 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Storage error: {exc}") from exc
 
     @app.delete("/voice-profiles/{profile_id}")
     def delete_voice_profile(profile_id: str, _: None = Depends(require_auth)) -> dict:
@@ -288,17 +341,20 @@ def create_app(
             updated = profiles.attach_reference_analysis(profile_id, body.wav_path)
             return {"profile": updated}
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_key_err_msg(exc)) from exc
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Storage error: {exc}") from exc
 
     @app.get("/synthetic-vocalists")
-    def list_synthetic_vocalists(_: None = Depends(require_auth)) -> dict:
+    async def list_synthetic_vocalists(_: None = Depends(require_auth)) -> dict:
         return {"vocalists": SYNTHETIC_VOCALISTS}
 
     @app.post("/voice-profiles/convert")
     async def convert_voice(body: VoiceConvertBody, _: None = Depends(require_auth)) -> dict:
         try:
+            await asyncio.to_thread(mgr.is_installed, body.model_id)
             return submit_voice_conversion(
                 mgr=mgr,
                 jobs=jobs,
@@ -307,18 +363,19 @@ def create_app(
                 target_id=body.target_id,
                 model_id=body.model_id,
                 pitch_shift_semitones=body.pitch_shift_semitones,
+                acknowledge_non_commercial=body.acknowledge_non_commercial,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_key_err_msg(exc)) from exc
+        except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/stems/separate")
     async def stems_separate(body: StemSeparateBody, _: None = Depends(require_auth)) -> dict:
         try:
-            return separate_stems(
+            return await separate_stems_async(
                 mgr=mgr,
                 jobs=jobs,
                 source_wav_path=body.source_wav_path,
@@ -327,6 +384,8 @@ def create_app(
             )
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Stem write failed: {exc}") from exc
 
     @app.post("/audio/transcode")
     def audio_transcode(body: TranscodeAudioBody, _: None = Depends(require_auth)) -> dict:
@@ -337,13 +396,17 @@ def create_app(
                 fmt=body.format,
                 bitrate_kbps=body.bitrate_kbps,
                 metadata=body.metadata,
+                bit_depth=body.bit_depth,
             )
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/generate/extend")
     async def generate_extend(body: ExtendSongBody, _: None = Depends(require_auth)) -> dict:
         try:
+            await asyncio.to_thread(mgr.is_installed, body.model_id)
             return submit_song_extension(
                 mgr=mgr,
                 jobs=jobs,
@@ -361,6 +424,7 @@ def create_app(
     @app.post("/generate/inpaint")
     async def generate_inpaint(body: InpaintSectionBody, _: None = Depends(require_auth)) -> dict:
         try:
+            await asyncio.to_thread(mgr.is_installed, body.model_id)
             return submit_section_inpaint(
                 mgr=mgr,
                 jobs=jobs,
@@ -378,6 +442,7 @@ def create_app(
     @app.post("/generate/cover")
     async def generate_cover(body: CoverRemixBody, _: None = Depends(require_auth)) -> dict:
         try:
+            await asyncio.to_thread(mgr.is_installed, body.model_id)
             return submit_cover_remix(
                 mgr=mgr,
                 jobs=jobs,
@@ -410,6 +475,8 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Storage error: {exc}") from exc
 
     @app.post("/lora/{project_id}/audit-dataset")
     def audit_lora(project_id: str, body: LoraAuditDatasetBody, _: None = Depends(require_auth)) -> dict:
@@ -417,9 +484,11 @@ def create_app(
             updated = loras.attach_dataset_audit(project_id, body.wav_paths)
             return {"project": updated}
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_key_err_msg(exc)) from exc
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Storage error: {exc}") from exc
 
     @app.post("/lora/{project_id}/train")
     async def train_lora(project_id: str, body: LoraTrainBody, _: None = Depends(require_auth)) -> dict:
@@ -432,11 +501,12 @@ def create_app(
                 epochs=body.epochs,
                 rank=body.rank,
                 learning_rate=body.learning_rate,
+                acknowledge_non_commercial=body.acknowledge_non_commercial,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=_key_err_msg(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -472,9 +542,12 @@ def create_app(
                 tempo_bpm=body.tempo_bpm,
                 output_path=body.output_path,
                 mode=body.mode,
+                seed=body.seed,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Audio write error: {exc}") from exc
 
     @app.post("/speech/synthesize")
     def speech_synthesize(body: SpeechSynthesizeBody, _: None = Depends(require_auth)) -> dict:
@@ -488,7 +561,7 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/visuals/timeline")
@@ -503,14 +576,27 @@ def create_app(
 
 def main() -> None:
     token = secrets.token_hex(24)
+    # Keep listening socket bound across uvicorn startup to eliminate TOCTOU port hijack race.
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
+    sock.setblocking(False)
     port = sock.getsockname()[1]
-    sock.close()
 
-    app = create_app(token)
-    print(json.dumps({"ready": True, "port": port, "token": token, "version": "0.6.0"}), flush=True)
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+    def _emit_ready() -> None:
+        print(json.dumps({"ready": True, "port": port, "token": token, "version": __version__}), flush=True)
+
+    app = create_app(token, on_ready=_emit_ready)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    try:
+        asyncio.run(server.serve(sockets=[sock]))
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

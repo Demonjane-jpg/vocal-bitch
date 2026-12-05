@@ -4,14 +4,15 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
-#include <thread>
+#include <unordered_set>
 
 namespace vb {
 
 /**
  * Authenticated local loopback TCP JSON-RPC server (127.0.0.1:0).
- * Prints readiness line {"ready":true,"port":...,"token":"...","version":"0.1.0"} on stdout.
+ * Prints readiness line {"ready":true,"port":...,"token":"...","version":"1.0.0"} on stdout.
  */
 class LocalRpcServer {
 public:
@@ -33,13 +34,16 @@ private:
     std::string handleVocalRpc(const std::string& method, const std::string& paramsJson, const std::string& idJson);
     std::string handleMasteringAndAnalysisRpc(const std::string& method, const std::string& paramsJson, const std::string& idJson);
     std::string handleMidiAndBatchRpc(const std::string& method, const std::string& paramsJson, const std::string& idJson);
-    std::string generateSessionToken();
+    bool generateSessionToken(std::string& tokenOut, std::string& errorOut);
 
     AudioEngine& engine_;
     uint16_t port_ = 0;
     std::string token_;
+    bool wsaStarted_ = false;
     std::atomic<bool> shutdownRequested_{false};
-    uintptr_t listenSocket_ = ~uintptr_t{0};
+    std::atomic<uintptr_t> listenSocket_{~uintptr_t{0}};
+    std::mutex clientsMutex_;
+    std::unordered_set<uintptr_t> activeClients_;
 };
 
 } // namespace vb

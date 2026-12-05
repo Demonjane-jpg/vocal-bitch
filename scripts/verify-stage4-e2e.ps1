@@ -153,14 +153,21 @@ try:
     assert post_mast["truePeakDb"] <= -0.8, f"Expected true peak <= -0.8 dBTP, got {post_mast['truePeakDb']}"
     print(f"[vb-engine] audio.exportMastered (-14 LUFS): LUFS={post_mast['integratedLufs']:.2f}, truePeak={post_mast['truePeakDb']:.2f} dBTP")
 
-    # 3. Reference A/B isolation verification
+    # 3. Reference A/B isolation & safe default export verification
     sync_payload["referenceAuditionActive"] = True
     rpc("project.syncGraph", sync_payload)
-    rpc("audio.exportWav", {"outputPath": ref_ab_wav, "sampleRate": 48000, "bitDepth": 24, "channels": 2, "startSample": 0, "endSample": 96000})
+    # Default export MUST suppress reference audition so users don't accidentally export the reference track
+    safe_mix_wav = os.path.join(tmp, "safe_mix_out.wav")
+    rpc("audio.exportWav", {"outputPath": safe_mix_wav, "sampleRate": 48000, "bitDepth": 24, "channels": 2, "startSample": 0, "endSample": 96000})
+    rpc("audio.loadSource", {"sourceId": "safe_mix", "filePath": safe_mix_wav})
+    safe_analysis = rpc("audio.analyzeSong", {"sourceId": "safe_mix"})
+    assert safe_analysis["truePeakDb"] < -12.0, f"Default export leaked reference audio: {safe_analysis['truePeakDb']}"
+    # Explicit opt-in honorReferenceAudition=True verifies uncolored Reference A/B isolation
+    rpc("audio.exportWav", {"outputPath": ref_ab_wav, "sampleRate": 48000, "bitDepth": 24, "channels": 2, "startSample": 0, "endSample": 96000, "honorReferenceAudition": True})
     rpc("audio.loadSource", {"sourceId": "ref_ab", "filePath": ref_ab_wav})
     ref_analysis = rpc("audio.analyzeSong", {"sourceId": "ref_ab"})
     assert ref_analysis["truePeakDb"] > -7.0, f"Expected unattenuated reference audio (> -7 dBTP), got {ref_analysis['truePeakDb']}"
-    print(f"[vb-engine] Reference A/B isolation: uncolored truePeak={ref_analysis['truePeakDb']:.2f} dBTP")
+    print(f"[vb-engine] Reference A/B isolation: safeDefault={safe_analysis['truePeakDb']:.2f} dBTP, uncoloredRef={ref_analysis['truePeakDb']:.2f} dBTP")
 
     rpc("engine.shutdown")
     sock.close()

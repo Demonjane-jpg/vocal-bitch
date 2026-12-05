@@ -7,13 +7,14 @@ import json
 from pathlib import Path
 import time
 
-from huggingface_hub import HfApi
-
+from vb_ai._storage_utils import atomic_write_json
 from vb_ai.hardware import probe_hardware
 from vb_ai.model_manager import MILESTONE_A_CATALOG, ModelManager
 
 
 def inspect_hf_catalog() -> list[dict]:
+    from huggingface_hub import HfApi
+
     api = HfApi()
     mgr = ModelManager()
     results = []
@@ -39,7 +40,8 @@ def inspect_hf_catalog() -> list[dict]:
             rec["hf_likes"] = getattr(info, "likes", None)
             card = getattr(info, "card_data", None)
             if card is not None:
-                rec["hf_card_license"] = getattr(card, "license", None)
+                lic = getattr(card, "license", None)
+                rec["hf_card_license"] = str(lic) if lic is not None else None
         except Exception as exc:
             rec["error"] = str(exc)
         results.append(rec)
@@ -48,27 +50,44 @@ def inspect_hf_catalog() -> list[dict]:
 
 
 def run_cuda_sanity_check() -> dict:
-    import torch
+    try:
+        import torch  # type: ignore
+    except ImportError as exc:
+        return {"cuda_available": False, "dtype": None, "matmul_2048_ms": None, "peak_alloc_mb": None, "error": str(exc)}
 
-    if not torch.cuda.is_available():
-        return {"cuda_available": False, "matmul_ms": None}
+    try:
+        if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+            return {"cuda_available": False, "dtype": None, "matmul_2048_ms": None, "peak_alloc_mb": None}
 
-    torch.cuda.reset_peak_memory_stats()
-    t0 = time.perf_counter()
-    a = torch.randn((2048, 2048), device="cuda", dtype=torch.bfloat16)
-    b = torch.randn((2048, 2048), device="cuda", dtype=torch.bfloat16)
-    c = a @ b
-    torch.cuda.synchronize()
-    dt_ms = (time.perf_counter() - t0) * 1000.0
-    peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
-    del a, b, c
-    torch.cuda.empty_cache()
-    return {
-        "cuda_available": True,
-        "device_name": torch.cuda.get_device_name(0),
-        "bf16_matmul_2048_ms": round(dt_ms, 2),
-        "peak_alloc_mb": round(peak_mb, 2),
-    }
+        if torch.cuda.is_bf16_supported():
+            dtype, dtype_name = torch.bfloat16, "bfloat16"
+        else:
+            dtype, dtype_name = torch.float16, "float16"
+
+        a = torch.randn((2048, 2048), device="cuda", dtype=dtype)
+        b = torch.randn((2048, 2048), device="cuda", dtype=dtype)
+        # Warmup cuBLAS context before timing
+        warm = a @ b
+        torch.cuda.synchronize()
+        del warm
+
+        torch.cuda.reset_peak_memory_stats()
+        t0 = time.perf_counter()
+        c = a @ b
+        torch.cuda.synchronize()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+        del a, b, c
+        torch.cuda.empty_cache()
+        return {
+            "cuda_available": True,
+            "device_name": torch.cuda.get_device_name(0),
+            "dtype": dtype_name,
+            "matmul_2048_ms": round(dt_ms, 2),
+            "peak_alloc_mb": round(peak_mb, 2),
+        }
+    except Exception as exc:
+        return {"cuda_available": False, "dtype": None, "matmul_2048_ms": None, "peak_alloc_mb": None, "error": str(exc)}
 
 
 def main() -> None:
@@ -77,6 +96,8 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path(__file__).parent / "milestone_a_report.json")
     args = parser.parse_args()
 
+    # Wait briefly after import-time prime so CPU percent isn't zero on cold invocation
+    time.sleep(0.05)
     hw = probe_hardware().to_dict()
     cuda_check = run_cuda_sanity_check()
     hf_rows = [] if args.skip_hf else inspect_hf_catalog()
@@ -86,8 +107,8 @@ def main() -> None:
         "cuda_sanity": cuda_check,
         "catalog_check": hf_rows,
     }
-    args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(json.dumps(report, indent=2))
+    atomic_write_json(args.out, report, indent=2)
+    print(json.dumps(report, indent=2, default=str))
 
 
 if __name__ == "__main__":

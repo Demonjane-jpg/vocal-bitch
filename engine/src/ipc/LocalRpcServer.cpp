@@ -17,8 +17,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace vb {
@@ -26,6 +31,122 @@ namespace vb {
 using json = nlohmann::json;
 
 namespace {
+
+constexpr const char* kEngineVersion = "1.0.0";
+constexpr size_t kMaxRpcLineBytes = 64u * 1024u * 1024u; // 64 MiB
+constexpr uint32_t kMaxPeakBins = 131072u;
+
+std::string safeDump(const json& j) {
+    return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+bool constantTimeEquals(const std::string& a, const std::string& b) noexcept {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+// Type-safe, null-safe JSON field extractors (prevents nlohmann::json::value() throwing on JSON null / wrong type)
+std::string jsonStr(const json& obj, const char* key, const std::string& def = "") {
+    if (!obj.is_object()) return def;
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return def;
+    return it->get<std::string>();
+}
+
+bool jsonBool(const json& obj, const char* key, bool def = false) {
+    if (!obj.is_object()) return def;
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_boolean()) return def;
+    return it->get<bool>();
+}
+
+double jsonDouble(const json& obj, const char* key, double def = 0.0) {
+    if (!obj.is_object()) return def;
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return def;
+    const double v = it->get<double>();
+    return std::isfinite(v) ? v : def;
+}
+
+float jsonFloat(const json& obj, const char* key, float def = 0.0f) {
+    return static_cast<float>(jsonDouble(obj, key, static_cast<double>(def)));
+}
+
+int jsonInt(const json& obj, const char* key, int def = 0) {
+    if (!obj.is_object()) return def;
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return def;
+    if (it->is_number_integer()) {
+        const int64_t v = it->get<int64_t>();
+        return static_cast<int>(std::clamp<int64_t>(v, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+    }
+    const double v = it->get<double>();
+    if (!std::isfinite(v)) return def;
+    return static_cast<int>(std::clamp(v, static_cast<double>(std::numeric_limits<int>::min()), static_cast<double>(std::numeric_limits<int>::max())));
+}
+
+uint32_t jsonU32(const json& obj, const char* key, uint32_t def = 0u) {
+    if (!obj.is_object()) return def;
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return def;
+    if (it->is_number_unsigned()) {
+        const uint64_t v = it->get<uint64_t>();
+        return static_cast<uint32_t>(std::min<uint64_t>(v, std::numeric_limits<uint32_t>::max()));
+    }
+    if (it->is_number_integer()) {
+        const int64_t v = it->get<int64_t>();
+        if (v < 0) return def;
+        return static_cast<uint32_t>(std::min<int64_t>(v, std::numeric_limits<uint32_t>::max()));
+    }
+    const double v = it->get<double>();
+    if (!std::isfinite(v) || v < 0.0) return def;
+    return static_cast<uint32_t>(std::min(v, static_cast<double>(std::numeric_limits<uint32_t>::max())));
+}
+
+int64_t jsonI64(const json& obj, const char* key, int64_t def = 0) {
+    if (!obj.is_object()) return def;
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return def;
+    if (it->is_number_integer()) return it->get<int64_t>();
+    if (it->is_number_unsigned()) {
+        const uint64_t v = it->get<uint64_t>();
+        return static_cast<int64_t>(std::min<uint64_t>(v, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+    }
+    const double v = it->get<double>();
+    if (!std::isfinite(v)) return def;
+    return static_cast<int64_t>(std::clamp(v, -9.0e18, 9.0e18));
+}
+
+uint64_t jsonU64(const json& obj, const char* key, uint64_t def = 0u) {
+    if (!obj.is_object()) return def;
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return def;
+    if (it->is_number_unsigned()) return it->get<uint64_t>();
+    if (it->is_number_integer()) {
+        const int64_t v = it->get<int64_t>();
+        return v < 0 ? def : static_cast<uint64_t>(v);
+    }
+    const double v = it->get<double>();
+    if (!std::isfinite(v) || v < 0.0) return def;
+    return static_cast<uint64_t>(std::min(v, 1.8e19));
+}
+
+#ifdef _WIN32
+bool sendAll(SOCKET s, const char* data, size_t len) noexcept {
+    size_t sentTotal = 0;
+    while (sentTotal < len) {
+        const int chunk = static_cast<int>(std::min<size_t>(len - sentTotal, 65536u));
+        const int n = send(s, data + sentTotal, chunk, 0);
+        if (n <= 0) return false;
+        sentTotal += static_cast<size_t>(n);
+    }
+    return true;
+}
+#endif
 
 AudioApi parseApi(const std::string& s) {
     if (s == "wasapi_exclusive") return AudioApi::WasapiExclusive;
@@ -52,13 +173,14 @@ BitDepth parseBitDepth(int bits) {
 
 ParametricEqParams parseEqJson(const json& q) {
     ParametricEqParams eq;
-    eq.enabled = q.value("enabled", false);
+    eq.enabled = jsonBool(q, "enabled", false);
     auto parseBand = [&](const char* key, EqBandParams& b) {
-        if (q.contains(key) && q[key].is_object()) {
-            b.enabled = q[key].value("enabled", true);
-            b.freqHz = q[key].value("freqHz", b.freqHz);
-            b.gainDb = q[key].value("gainDb", 0.0);
-            b.q = q[key].value("q", b.q);
+        const auto it = q.find(key);
+        if (it != q.end() && it->is_object()) {
+            b.enabled = jsonBool(*it, "enabled", b.enabled);
+            b.freqHz = jsonDouble(*it, "freqHz", b.freqHz);
+            b.gainDb = jsonDouble(*it, "gainDb", 0.0);
+            b.q = jsonDouble(*it, "q", b.q);
         }
     };
     parseBand("hpf", eq.hpf);
@@ -71,36 +193,35 @@ ParametricEqParams parseEqJson(const json& q) {
 
 MasteringParams parseMasteringJson(const json& mj) {
     MasteringParams mp;
-    mp.bypassAll = mj.value("bypassAll", false);
-    if (mj.contains("eq") && mj["eq"].is_object()) {
-        mp.eq = parseEqJson(mj["eq"]);
+    mp.bypassAll = jsonBool(mj, "bypassAll", false);
+    if (auto it = mj.find("eq"); it != mj.end() && it->is_object()) {
+        mp.eq = parseEqJson(*it);
     }
-    if (mj.contains("multiband") && mj["multiband"].is_object()) {
-        const auto& mb = mj["multiband"];
-        mp.multiband.enabled = mb.value("enabled", false);
+    if (auto it = mj.find("multiband"); it != mj.end() && it->is_object()) {
+        const auto& mb = *it;
+        mp.multiband.enabled = jsonBool(mb, "enabled", false);
         auto parseBand = [&](const char* key, MultibandBandParams& b) {
-            if (mb.contains(key) && mb[key].is_object()) {
-                b.thresholdDb = mb[key].value("thresholdDb", b.thresholdDb);
-                b.ratio = mb[key].value("ratio", b.ratio);
-                b.makeupGainDb = mb[key].value("makeupGainDb", b.makeupGainDb);
+            const auto bit = mb.find(key);
+            if (bit != mb.end() && bit->is_object()) {
+                b.thresholdDb = jsonFloat(*bit, "thresholdDb", b.thresholdDb);
+                b.ratio = jsonFloat(*bit, "ratio", b.ratio);
+                b.makeupGainDb = jsonFloat(*bit, "makeupGainDb", b.makeupGainDb);
             }
         };
         parseBand("low", mp.multiband.low);
         parseBand("mid", mp.multiband.mid);
         parseBand("high", mp.multiband.high);
     }
-    if (mj.contains("imager") && mj["imager"].is_object()) {
-        const auto& im = mj["imager"];
-        mp.imager.enabled = im.value("enabled", false);
-        mp.imager.width = im.value("width", 1.0f);
-        mp.imager.monoBassHz = im.value("monoBassHz", 120.0f);
+    if (auto it = mj.find("imager"); it != mj.end() && it->is_object()) {
+        mp.imager.enabled = jsonBool(*it, "enabled", false);
+        mp.imager.width = jsonFloat(*it, "width", 1.0f);
+        mp.imager.monoBassHz = jsonFloat(*it, "monoBassHz", 120.0f);
     }
-    if (mj.contains("limiter") && mj["limiter"].is_object()) {
-        const auto& lm = mj["limiter"];
-        mp.limiter.enabled = lm.value("enabled", true);
-        mp.limiter.ceilingDb = lm.value("ceilingDb", -1.0f);
-        mp.limiter.driveDb = lm.value("driveDb", 0.0f);
-        mp.limiter.releaseMs = lm.value("releaseMs", 60.0f);
+    if (auto it = mj.find("limiter"); it != mj.end() && it->is_object()) {
+        mp.limiter.enabled = jsonBool(*it, "enabled", false);
+        mp.limiter.ceilingDb = jsonFloat(*it, "ceilingDb", -1.0f);
+        mp.limiter.driveDb = jsonFloat(*it, "driveDb", 0.0f);
+        mp.limiter.releaseMs = jsonFloat(*it, "releaseMs", 60.0f);
     }
     return mp;
 }
@@ -185,34 +306,52 @@ LocalRpcServer::LocalRpcServer(AudioEngine& engine) : engine_(engine) {}
 LocalRpcServer::~LocalRpcServer() {
     requestShutdown();
 #ifdef _WIN32
-    if (listenSocket_ != INVALID_SOCKET) {
-        closesocket(static_cast<SOCKET>(listenSocket_));
-        listenSocket_ = INVALID_SOCKET;
+    if (wsaStarted_) {
+        WSACleanup();
+        wsaStarted_ = false;
     }
-    WSACleanup();
 #endif
 }
 
-std::string LocalRpcServer::generateSessionToken() {
+bool LocalRpcServer::generateSessionToken(std::string& tokenOut, std::string& errorOut) {
     std::array<uint8_t, 32> bytes{};
 #ifdef _WIN32
-    BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    const NTSTATUS status = BCryptGenRandom(
+        nullptr,
+        bytes.data(),
+        static_cast<ULONG>(bytes.size()),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    );
+    if (status != 0) {
+        errorOut = "BCryptGenRandom failed to generate session token.";
+        return false;
+    }
+#else
+    errorOut = "Unsupported OS for session token generation.";
+    return false;
 #endif
     static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
+    tokenOut.clear();
+    tokenOut.reserve(64);
     for (uint8_t b : bytes) {
-        out.push_back(kHex[(b >> 4) & 0xF]);
-        out.push_back(kHex[b & 0xF]);
+        tokenOut.push_back(kHex[(b >> 4) & 0xF]);
+        tokenOut.push_back(kHex[b & 0xF]);
     }
-    return out;
+    return true;
 }
 
 bool LocalRpcServer::start(std::string& errorOut) {
 #ifdef _WIN32
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        errorOut = "WSAStartup failed.";
+    if (!wsaStarted_) {
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            errorOut = "WSAStartup failed.";
+            return false;
+        }
+        wsaStarted_ = true;
+    }
+
+    if (!generateSessionToken(token_, errorOut)) {
         return false;
     }
 
@@ -240,15 +379,15 @@ bool LocalRpcServer::start(std::string& errorOut) {
         return false;
     }
 
-    if (listen(s, 8) == SOCKET_ERROR) {
+    if (listen(s, 16) == SOCKET_ERROR) {
         closesocket(s);
         errorOut = "listen failed.";
         return false;
     }
 
     port_ = ntohs(addr.sin_port);
-    token_ = generateSessionToken();
-    listenSocket_ = static_cast<uintptr_t>(s);
+    shutdownRequested_.store(false, std::memory_order_release);
+    listenSocket_.store(static_cast<uintptr_t>(s), std::memory_order_release);
     return true;
 #else
     errorOut = "Unsupported OS";
@@ -259,60 +398,163 @@ bool LocalRpcServer::start(std::string& errorOut) {
 void LocalRpcServer::requestShutdown() {
     shutdownRequested_.store(true, std::memory_order_release);
 #ifdef _WIN32
-    if (listenSocket_ != INVALID_SOCKET) {
-        closesocket(static_cast<SOCKET>(listenSocket_));
-        listenSocket_ = INVALID_SOCKET;
+    const uintptr_t prev = listenSocket_.exchange(static_cast<uintptr_t>(INVALID_SOCKET), std::memory_order_acq_rel);
+    if (prev != static_cast<uintptr_t>(INVALID_SOCKET)) {
+        closesocket(static_cast<SOCKET>(prev));
     }
 #endif
 }
 
 void LocalRpcServer::runUntilShutdown() {
+#ifdef _WIN32
+    if (listenSocket_.load(std::memory_order_acquire) == static_cast<uintptr_t>(INVALID_SOCKET)) {
+        return;
+    }
+
     json ready = {
         {"ready", true},
         {"port", port_},
         {"token", token_},
-        {"version", "0.1.0"}
+        {"version", kEngineVersion}
     };
-    std::cout << ready.dump() << std::endl;
+    std::cout << safeDump(ready) << std::endl;
     std::cout.flush();
 
-#ifdef _WIN32
-    std::vector<std::thread> workers;
+    struct WorkerEntry {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<WorkerEntry> workers;
+
+    auto reapFinished = [&]() {
+        workers.erase(
+            std::remove_if(
+                workers.begin(),
+                workers.end(),
+                [](WorkerEntry& w) {
+                    if (w.done && w.done->load(std::memory_order_acquire)) {
+                        if (w.thread.joinable()) w.thread.join();
+                        return true;
+                    }
+                    return false;
+                }
+            ),
+            workers.end()
+        );
+    };
+
+    int consecutiveAcceptErrors = 0;
     while (!shutdownRequested_.load(std::memory_order_acquire)) {
-        SOCKET ls = static_cast<SOCKET>(listenSocket_);
+        const SOCKET ls = static_cast<SOCKET>(listenSocket_.load(std::memory_order_acquire));
         if (ls == INVALID_SOCKET) break;
+
         SOCKET client = accept(ls, nullptr, nullptr);
         if (client == INVALID_SOCKET) {
             if (shutdownRequested_.load(std::memory_order_acquire)) break;
+            const int wsaErr = WSAGetLastError();
+            if (wsaErr == WSAEINVAL || wsaErr == WSAENOTSOCK || wsaErr == WSAEINTR) {
+                break;
+            }
+            if (++consecutiveAcceptErrors > 10) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
             continue;
         }
+        consecutiveAcceptErrors = 0;
 
-        workers.emplace_back([this, client]() {
-            std::string buffer;
-            char chunk[4096];
-            while (!shutdownRequested_.load(std::memory_order_acquire)) {
-                const int recvd = recv(client, chunk, sizeof(chunk), 0);
-                if (recvd <= 0) break;
-                buffer.append(chunk, static_cast<size_t>(recvd));
+        // Disable Nagle algorithm for snappy low-latency loopback RPC
+        BOOL noDelay = TRUE;
+        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
 
-                size_t nl = std::string::npos;
-                while ((nl = buffer.find('\n')) != std::string::npos) {
-                    std::string line = buffer.substr(0, nl);
-                    buffer.erase(0, nl + 1);
-                    if (!line.empty() && line.back() == '\r') line.pop_back();
-                    if (line.empty()) continue;
+        reapFinished();
 
-                    std::string reply = handleRequestLine(line);
-                    reply.push_back('\n');
-                    send(client, reply.data(), static_cast<int>(reply.size()), 0);
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex_);
+            if (shutdownRequested_.load(std::memory_order_acquire)) {
+                closesocket(client);
+                break;
+            }
+            activeClients_.insert(static_cast<uintptr_t>(client));
+        }
+
+        auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+        std::thread t([this, client, doneFlag]() {
+            try {
+                std::string buffer;
+                size_t readOffset = 0;
+                char chunk[4096];
+                bool closeConn = false;
+
+                while (!closeConn && !shutdownRequested_.load(std::memory_order_acquire)) {
+                    fd_set readSet;
+                    FD_ZERO(&readSet);
+                    FD_SET(client, &readSet);
+                    timeval tv{};
+                    tv.tv_sec = 0;
+                    tv.tv_usec = 25000; // 25 ms poll so shutdown wakes idle clients cleanly without cutting in-flight replies
+                    const int ready = select(0, &readSet, nullptr, nullptr, &tv);
+                    if (ready == 0) continue;
+                    if (ready == SOCKET_ERROR) break;
+
+                    const int recvd = recv(client, chunk, sizeof(chunk), 0);
+                    if (recvd <= 0) break;
+
+                    if (buffer.size() - readOffset + static_cast<size_t>(recvd) > kMaxRpcLineBytes) {
+                        const std::string err = safeDump({
+                            {"id", nullptr},
+                            {"ok", false},
+                            {"error", {{"code", "request_too_large"}, {"message", "RPC line exceeds 64 MiB limit."}}}
+                        }) + "\n";
+                        sendAll(client, err.data(), err.size());
+                        break;
+                    }
+                    buffer.append(chunk, static_cast<size_t>(recvd));
+
+                    size_t nl = std::string::npos;
+                    while ((nl = buffer.find('\n', readOffset)) != std::string::npos) {
+                        std::string line(buffer.data() + readOffset, nl - readOffset);
+                        readOffset = nl + 1;
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        if (line.empty()) continue;
+
+                        std::string reply = handleRequestLine(line);
+                        reply.push_back('\n');
+                        if (!sendAll(client, reply.data(), reply.size())) {
+                            closeConn = true;
+                            break;
+                        }
+                        if (shutdownRequested_.load(std::memory_order_acquire)) {
+                            closeConn = true;
+                            break;
+                        }
+                    }
+
+                    // Compact buffer in O(N) amortized time
+                    if (readOffset == buffer.size()) {
+                        buffer.clear();
+                        readOffset = 0;
+                    } else if (readOffset > 65536u && readOffset * 2u >= buffer.size()) {
+                        buffer.erase(0, readOffset);
+                        readOffset = 0;
+                    }
                 }
+            } catch (...) {
+                // Never allow an exception to terminate the server process from a worker thread
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(clientsMutex_);
+                activeClients_.erase(static_cast<uintptr_t>(client));
             }
             closesocket(client);
+            doneFlag->store(true, std::memory_order_release);
         });
+        workers.push_back(WorkerEntry{ std::move(t), std::move(doneFlag) });
     }
 
-    for (auto& t : workers) {
-        if (t.joinable()) t.join();
+    // Workers exit cleanly after flushing any in-flight reply (or within <= 25 ms when idle).
+    for (auto& w : workers) {
+        if (w.thread.joinable()) w.thread.join();
     }
 #endif
 }
@@ -321,14 +563,14 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
     const json id = json::parse(idJson);
     const json params = json::parse(paramsJson);
     auto okResp = [&](const json& res) {
-        return json({{"id", id}, {"ok", true}, {"result", res}}).dump();
+        return safeDump(json({{"id", id}, {"ok", true}, {"result", res}}));
     };
     auto errResp = [&](const std::string& code, const std::string& msg) {
-        return json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}).dump();
+        return safeDump(json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}));
     };
 
     if (method == "vocal.analyzePitch") {
-        const std::string sourceId = params.value("sourceId", "");
+        const std::string sourceId = jsonStr(params, "sourceId");
         PitchAnalysisResult analysis;
         std::string err;
         if (!engine_.analyzeSourcePitch(sourceId, analysis, err)) {
@@ -368,27 +610,28 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
         });
     }
     if (method == "vocal.renderPitchCorrection") {
-        const std::string sourceId = params.value("sourceId", "");
-        const std::string outputPath = params.value("outputPath", "");
-        const json cfgJ = params.contains("config") && params["config"].is_object() ? params["config"] : json::object();
+        const std::string sourceId = jsonStr(params, "sourceId");
+        const std::string outputPath = jsonStr(params, "outputPath");
+        const json cfgJ = (params.contains("config") && params["config"].is_object()) ? params["config"] : json::object();
         PitchCorrectionConfig cfg;
-        cfg.keyRoot = cfgJ.value("keyRoot", 0);
-        cfg.scaleMask = static_cast<uint16_t>(cfgJ.value("scaleMask", static_cast<int>(scale_masks::kChromatic)));
-        cfg.strength = cfgJ.value("strength", 0.85f);
-        cfg.retuneSpeedMs = cfgJ.value("retuneSpeedMs", 25.0f);
-        cfg.humanize = cfgJ.value("humanize", 0.25f);
-        cfg.formantShiftSemitones = cfgJ.value("formantShiftSemitones", 0.0f);
-        cfg.preserveFormants = cfgJ.value("preserveFormants", true);
-        cfg.vibratoScale = cfgJ.value("vibratoScale", 1.0f);
+        cfg.keyRoot = jsonInt(cfgJ, "keyRoot", 0);
+        cfg.scaleMask = static_cast<uint16_t>(jsonInt(cfgJ, "scaleMask", static_cast<int>(scale_masks::kChromatic)) & 0xFFFF);
+        cfg.strength = jsonFloat(cfgJ, "strength", 0.85f);
+        cfg.retuneSpeedMs = jsonFloat(cfgJ, "retuneSpeedMs", 25.0f);
+        cfg.humanize = jsonFloat(cfgJ, "humanize", 0.25f);
+        cfg.formantShiftSemitones = jsonFloat(cfgJ, "formantShiftSemitones", 0.0f);
+        cfg.preserveFormants = jsonBool(cfgJ, "preserveFormants", true);
+        cfg.vibratoScale = jsonFloat(cfgJ, "vibratoScale", 1.0f);
         if (cfgJ.contains("noteEdits") && cfgJ["noteEdits"].is_array()) {
             for (const auto& ej : cfgJ["noteEdits"]) {
+                if (!ej.is_object()) continue;
                 NoteEditOverride ed;
-                ed.noteId = ej.value("noteId", 0u);
-                ed.pitchShiftSemitones = ej.value("pitchShiftSemitones", 0.0f);
-                ed.fineCents = ej.value("fineCents", 0.0f);
-                ed.vibratoDepthScale = ej.value("vibratoDepthScale", 1.0f);
-                ed.formantShiftSemitones = ej.value("formantShiftSemitones", 0.0f);
-                ed.bypass = ej.value("bypass", false);
+                ed.noteId = jsonU32(ej, "noteId", 0u);
+                ed.pitchShiftSemitones = jsonFloat(ej, "pitchShiftSemitones", 0.0f);
+                ed.fineCents = jsonFloat(ej, "fineCents", 0.0f);
+                ed.vibratoDepthScale = jsonFloat(ej, "vibratoDepthScale", 1.0f);
+                ed.formantShiftSemitones = jsonFloat(ej, "formantShiftSemitones", 0.0f);
+                ed.bypass = jsonBool(ej, "bypass", false);
                 cfg.noteEdits.push_back(ed);
             }
         }
@@ -400,10 +643,10 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
         return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
     }
     if (method == "vocal.timeStretch") {
-        const std::string sourceId = params.value("sourceId", "");
-        const std::string outputPath = params.value("outputPath", "");
-        const double ratio = params.value("stretchRatio", 1.0);
-        const bool preservePitch = params.value("preservePitch", true);
+        const std::string sourceId = jsonStr(params, "sourceId");
+        const std::string outputPath = jsonStr(params, "outputPath");
+        const double ratio = jsonDouble(params, "stretchRatio", 1.0);
+        const bool preservePitch = jsonBool(params, "preservePitch", true);
         size_t framesOut = 0;
         std::string err;
         if (!engine_.timeStretchWav(sourceId, outputPath, ratio, preservePitch, framesOut, err)) {
@@ -412,9 +655,9 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
         return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
     }
     if (method == "vocal.alignToReference") {
-        const std::string tgt = params.value("targetSourceId", "");
-        const std::string ref = params.value("referenceSourceId", "");
-        const std::string out = params.value("outputPath", "");
+        const std::string tgt = jsonStr(params, "targetSourceId");
+        const std::string ref = jsonStr(params, "referenceSourceId");
+        const std::string out = jsonStr(params, "outputPath");
         double shiftMs = 0.0;
         size_t framesOut = 0;
         std::string err;
@@ -424,27 +667,28 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
         return okResp({{"outputPath", out}, {"frameCount", framesOut}, {"estimatedShiftMs", shiftMs}});
     }
     if (method == "vocal.generateHarmony") {
-        const std::string sourceId = params.value("sourceId", "");
-        const std::string outputPath = params.value("outputPath", "");
-        const std::string mode = params.value("mode", "harmony");
-        const float spread = params.value("spread", 0.85f);
-        const float humanize = params.value("humanize", 0.6f);
-        const int choirCount = params.value("choirCount", 6);
-        const int keyRoot = params.value("keyRoot", 0);
-        const uint16_t scaleMask = static_cast<uint16_t>(params.value("scaleMask", static_cast<int>(scale_masks::kMajor)));
+        const std::string sourceId = jsonStr(params, "sourceId");
+        const std::string outputPath = jsonStr(params, "outputPath");
+        const std::string mode = jsonStr(params, "mode", "harmony");
+        const float spread = jsonFloat(params, "spread", 0.85f);
+        const float humanize = jsonFloat(params, "humanize", 0.6f);
+        const int choirCount = jsonInt(params, "choirCount", 6);
+        const int keyRoot = jsonInt(params, "keyRoot", 0);
+        const uint16_t scaleMask = static_cast<uint16_t>(jsonInt(params, "scaleMask", static_cast<int>(scale_masks::kMajor)) & 0xFFFF);
         std::vector<HarmonyVoiceConfig> voices;
         if (params.contains("voices") && params["voices"].is_array()) {
             for (const auto& vj : params["voices"]) {
+                if (!vj.is_object()) continue;
                 HarmonyVoiceConfig hv;
-                hv.intervalSemitones = vj.value("intervalSemitones", 4);
-                hv.scaleAware = vj.value("scaleAware", true);
-                hv.keyRoot = vj.value("keyRoot", keyRoot);
-                hv.scaleMask = static_cast<uint16_t>(vj.value("scaleMask", static_cast<int>(scaleMask)));
-                hv.gainDb = vj.value("gainDb", -4.0f);
-                hv.pan = vj.value("pan", 0.0f);
-                hv.timingOffsetMs = vj.value("timingOffsetMs", 12.0f);
-                hv.detuneCents = vj.value("detuneCents", 6.0f);
-                hv.formantShiftSemitones = vj.value("formantShiftSemitones", 0.35f);
+                hv.intervalSemitones = jsonInt(vj, "intervalSemitones", 4);
+                hv.scaleAware = jsonBool(vj, "scaleAware", true);
+                hv.keyRoot = jsonInt(vj, "keyRoot", keyRoot);
+                hv.scaleMask = static_cast<uint16_t>(jsonInt(vj, "scaleMask", static_cast<int>(scaleMask)) & 0xFFFF);
+                hv.gainDb = jsonFloat(vj, "gainDb", -4.0f);
+                hv.pan = jsonFloat(vj, "pan", 0.0f);
+                hv.timingOffsetMs = jsonFloat(vj, "timingOffsetMs", 12.0f);
+                hv.detuneCents = jsonFloat(vj, "detuneCents", 6.0f);
+                hv.formantShiftSemitones = jsonFloat(vj, "formantShiftSemitones", 0.35f);
                 voices.push_back(hv);
             }
         }
@@ -457,11 +701,11 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
     }
     if (method == "vocal.generateWarmupWav") {
         WarmupConfig cfg;
-        cfg.rootMidi = params.value("rootMidi", 60);
-        cfg.pattern = params.value("pattern", "five_tone");
-        cfg.tempoBpm = params.value("tempoBpm", 100.0);
-        cfg.sampleRate = params.value("sampleRate", 48000u);
-        const std::string outputPath = params.value("outputPath", "");
+        cfg.rootMidi = jsonInt(params, "rootMidi", 60);
+        cfg.pattern = jsonStr(params, "pattern", "five_tone");
+        cfg.tempoBpm = jsonDouble(params, "tempoBpm", 100.0);
+        cfg.sampleRate = jsonU32(params, "sampleRate", 48000u);
+        const std::string outputPath = jsonStr(params, "outputPath");
         size_t framesOut = 0;
         std::string err;
         if (!engine_.generateWarmupWav(cfg, outputPath, framesOut, err)) {
@@ -480,14 +724,14 @@ std::string LocalRpcServer::handleMasteringAndAnalysisRpc(
     const json id = json::parse(idJson);
     const json params = json::parse(paramsJson);
     auto okResp = [&](const json& res) {
-        return json({{"id", id}, {"ok", true}, {"result", res}}).dump();
+        return safeDump(json({{"id", id}, {"ok", true}, {"result", res}}));
     };
     auto errResp = [&](const std::string& code, const std::string& msg) {
-        return json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}).dump();
+        return safeDump(json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}));
     };
 
     if (method == "audio.analyzeSong") {
-        const std::string sourceId = params.value("sourceId", "");
+        const std::string sourceId = jsonStr(params, "sourceId");
         SongAnalysisResult res;
         std::string err;
         if (!engine_.analyzeSongSource(sourceId, res, err)) {
@@ -505,15 +749,15 @@ std::string LocalRpcServer::handleMasteringAndAnalysisRpc(
     }
     if (method == "audio.exportMastered") {
         ExportWavRequest er;
-        er.outputPath = params.value("outputPath", "");
-        er.sampleRate = params.value("sampleRate", 48000u);
-        er.bitDepth = parseBitDepth(params.value("bitDepth", 24));
-        er.channels = params.value("channels", 2u);
-        er.applyDither = params.value("applyDither", true);
-        er.startSample = params.value("startSample", int64_t{0});
-        er.endSample = params.value("endSample", int64_t{-1});
-        er.targetLufs = params.value("targetLufs", 0.0f);
-        er.ceilingDb = params.value("ceilingDb", -1.0f);
+        er.outputPath = jsonStr(params, "outputPath");
+        er.sampleRate = jsonU32(params, "sampleRate", 48000u);
+        er.bitDepth = parseBitDepth(jsonInt(params, "bitDepth", 24));
+        er.channels = jsonU32(params, "channels", 2u);
+        er.applyDither = jsonBool(params, "applyDither", true);
+        er.startSample = jsonI64(params, "startSample", 0);
+        er.endSample = jsonI64(params, "endSample", -1);
+        er.targetLufs = jsonFloat(params, "targetLufs", 0.0f);
+        er.ceilingDb = jsonFloat(params, "ceilingDb", -1.0f);
 
         const auto res = engine_.exportWav(er, nullptr);
         if (!res.ok) return errResp("export_error", res.errorMessage);
@@ -534,16 +778,16 @@ std::string LocalRpcServer::handleMidiAndBatchRpc(
     const json id = json::parse(idJson);
     const json params = json::parse(paramsJson);
     auto okResp = [&](const json& res) {
-        return json({{"id", id}, {"ok", true}, {"result", res}}).dump();
+        return safeDump(json({{"id", id}, {"ok", true}, {"result", res}}));
     };
     auto errResp = [&](const std::string& code, const std::string& msg) {
-        return json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}).dump();
+        return safeDump(json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}));
     };
 
     if (method == "midi.extractFromSource") {
-        const std::string sourceId = params.value("sourceId", "");
-        const std::string outputMidiPath = params.value("outputMidiPath", "");
-        const double tempoBpm = params.value("tempoBpm", 120.0);
+        const std::string sourceId = jsonStr(params, "sourceId");
+        const std::string outputMidiPath = jsonStr(params, "outputMidiPath");
+        const double tempoBpm = jsonDouble(params, "tempoBpm", 120.0);
         std::vector<MidiNoteEvent> notes;
         std::string err;
         if (!engine_.extractMidiFromSource(sourceId, outputMidiPath, tempoBpm, notes, err)) {
@@ -561,17 +805,18 @@ std::string LocalRpcServer::handleMidiAndBatchRpc(
         return okResp({{"outputMidiPath", outputMidiPath}, {"notes", arr}});
     }
     if (method == "midi.renderToWav") {
-        const std::string instrument = params.value("instrument", "piano");
-        const uint32_t sr = params.value("sampleRate", 48000u);
-        const std::string outputPath = params.value("outputPath", "");
+        const std::string instrument = jsonStr(params, "instrument", "piano");
+        const uint32_t sr = jsonU32(params, "sampleRate", 48000u);
+        const std::string outputPath = jsonStr(params, "outputPath");
         std::vector<MidiNoteEvent> notes;
         if (params.contains("notes") && params["notes"].is_array()) {
             for (const auto& nj : params["notes"]) {
+                if (!nj.is_object()) continue;
                 MidiNoteEvent ev;
-                ev.noteNumber = nj.value("noteNumber", 60);
-                ev.velocity = nj.value("velocity", 100);
-                ev.startSec = nj.value("startSec", 0.0);
-                ev.durationSec = nj.value("durationSec", 0.5);
+                ev.noteNumber = jsonInt(nj, "noteNumber", 60);
+                ev.velocity = jsonInt(nj, "velocity", 100);
+                ev.startSec = jsonDouble(nj, "startSec", 0.0);
+                ev.durationSec = jsonDouble(nj, "durationSec", 0.5);
                 notes.push_back(ev);
             }
         }
@@ -583,10 +828,10 @@ std::string LocalRpcServer::handleMidiAndBatchRpc(
         return okResp({{"outputPath", outputPath}, {"frameCount", framesOut}});
     }
     if (method == "audio.batchExportStems") {
-        const std::string outputDir = params.value("outputDir", "");
-        const uint32_t sr = params.value("sampleRate", 48000u);
-        const BitDepth bd = parseBitDepth(params.value("bitDepth", 24));
-        const float targetLufs = params.value("targetLufs", 0.0f);
+        const std::string outputDir = jsonStr(params, "outputDir");
+        const uint32_t sr = jsonU32(params, "sampleRate", 48000u);
+        const BitDepth bd = parseBitDepth(jsonInt(params, "bitDepth", 24));
+        const float targetLufs = jsonFloat(params, "targetLufs", 0.0f);
         std::vector<std::string> files;
         std::string err;
         if (!engine_.batchExportStems(outputDir, sr, bd, targetLufs, files, err)) {
@@ -598,42 +843,62 @@ std::string LocalRpcServer::handleMidiAndBatchRpc(
 }
 
 std::string LocalRpcServer::handleRequestLine(const std::string& line) {
-    json req;
-    try {
-        req = json::parse(line);
-    } catch (const std::exception& e) {
-        return json({{"id", nullptr}, {"ok", false}, {"error", {{"code", "parse_error"}, {"message", e.what()}}}}).dump();
-    }
-
-    const json id = req.contains("id") ? req["id"] : json(nullptr);
-    const std::string tok = req.value("token", "");
-    if (tok != token_) {
-        return json({{"id", id}, {"ok", false}, {"error", {{"code", "unauthorized"}, {"message", "Invalid session token"}}}}).dump();
-    }
-
-    const std::string method = req.value("method", "");
-    const json params = req.contains("params") && req["params"].is_object() ? req["params"] : json::object();
-
+    json id = nullptr;
     auto okResp = [&](const json& res) {
-        return json({{"id", id}, {"ok", true}, {"result", res}}).dump();
+        return safeDump(json({{"id", id}, {"ok", true}, {"result", res}}));
     };
     auto errResp = [&](const std::string& code, const std::string& msg) {
-        return json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}).dump();
+        return safeDump(json({{"id", id}, {"ok", false}, {"error", {{"code", code}, {"message", msg}}}}));
     };
 
     try {
+        json req;
+        try {
+            req = json::parse(line);
+        } catch (const std::exception& e) {
+            return errResp("parse_error", e.what());
+        }
+
+        if (!req.is_object()) {
+            return errResp("invalid_request", "RPC request must be a JSON object.");
+        }
+
+        if (auto it = req.find("id"); it != req.end()) {
+            id = *it;
+        }
+
+        const std::string tok = jsonStr(req, "token");
+        if (token_.empty() || !constantTimeEquals(tok, token_)) {
+            return errResp("unauthorized", "Invalid session token");
+        }
+
+        const std::string method = jsonStr(req, "method");
+        if (method.empty()) {
+            return errResp("invalid_request", "Missing or invalid RPC method.");
+        }
+
+        const json params = (req.contains("params") && req["params"].is_object()) ? req["params"] : json::object();
+
         if (method == "engine.ping") {
-            return okResp({{"pong", true}, {"version", "0.1.0"}});
+            return okResp({{"pong", true}, {"version", kEngineVersion}});
         }
         if (method == "engine.shutdown") {
-            requestShutdown();
+            // Note: do NOT shut down the caller's socket before returning reply; requestShutdown
+            // sets shutdownRequested_ and closes listenSocket_ — reply is sent right after we return.
+            shutdownRequested_.store(true, std::memory_order_release);
+#ifdef _WIN32
+            const uintptr_t prev = listenSocket_.exchange(static_cast<uintptr_t>(INVALID_SOCKET), std::memory_order_acq_rel);
+            if (prev != static_cast<uintptr_t>(INVALID_SOCKET)) {
+                closesocket(static_cast<SOCKET>(prev));
+            }
+#endif
             return okResp({{"shuttingDown", true}});
         }
         if (method == "telemetry.get") {
             return okResp(telemetryToJson(engine_.getTelemetry()));
         }
         if (method == "device.list") {
-            const AudioApi api = parseApi(params.value("api", "wasapi_shared"));
+            const AudioApi api = parseApi(jsonStr(params, "api", "wasapi_shared"));
             const auto res = engine_.listDevices(api);
             json inputs = json::array();
             for (const auto& d : res.inputs) {
@@ -657,21 +922,28 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
         }
         if (method == "device.configure" || method == "device.test") {
             AudioDeviceConfig cfg;
-            cfg.api = parseApi(params.value("api", "wasapi_shared"));
-            cfg.inputDeviceId = params.value("inputDeviceId", "");
-            cfg.outputDeviceId = params.value("outputDeviceId", "");
-            cfg.sampleRate = params.value("sampleRate", 48000u);
-            cfg.bufferSizeFrames = params.value("bufferSizeFrames", 256u);
-            cfg.inputChannels = params.value("inputChannels", 1u);
-            cfg.outputChannels = params.value("outputChannels", 2u);
-            cfg.enableInput = params.value("enableInput", true);
+            cfg.api = parseApi(jsonStr(params, "api", "wasapi_shared"));
+            cfg.inputDeviceId = jsonStr(params, "inputDeviceId");
+            cfg.outputDeviceId = jsonStr(params, "outputDeviceId");
+            cfg.sampleRate = jsonU32(params, "sampleRate", 48000u);
+            cfg.bufferSizeFrames = jsonU32(params, "bufferSizeFrames", 256u);
+            cfg.inputChannels = jsonU32(params, "inputChannels", 1u);
+            cfg.outputChannels = jsonU32(params, "outputChannels", 2u);
+            cfg.inputChannelIndex = jsonU32(params, "inputChannelIndex", 0u);
+            cfg.enableInput = jsonBool(params, "enableInput", true);
 
             if (method == "device.configure") {
                 std::string err;
                 if (!engine_.configureDevice(cfg, err)) {
                     return errResp("device_error", err);
                 }
-                return okResp({{"configured", true}, {"latencyMs", engine_.getTelemetry().estimatedLatencyMs}});
+                const auto active = engine_.activeDeviceConfig();
+                return okResp({
+                    {"configured", true},
+                    {"sampleRate", active.sampleRate},
+                    {"bufferSizeFrames", active.bufferSizeFrames},
+                    {"latencyMs", engine_.getTelemetry().estimatedLatencyMs}
+                });
             } else {
                 const auto tr = engine_.testDevice(cfg);
                 return okResp({
@@ -702,37 +974,42 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             return okResp({{"isPlaying", false}, {"playheadSamples", 0}});
         }
         if (method == "transport.seek") {
-            engine_.seek(params.value("samplePos", int64_t{0}));
-            return okResp({{"playheadSamples", engine_.getTelemetry().playheadSamples}});
+            const int64_t sought = engine_.seek(jsonI64(params, "samplePos", 0));
+            return okResp({{"playheadSamples", sought}});
         }
         if (method == "transport.setLoop") {
             engine_.setLoop(
-                params.value("enabled", false),
-                params.value("startSamples", int64_t{0}),
-                params.value("endSamples", int64_t{0})
+                jsonBool(params, "enabled", false),
+                jsonI64(params, "startSamples", 0),
+                jsonI64(params, "endSamples", 0)
             );
             return okResp({{"updated", true}});
         }
         if (method == "transport.setMetronome") {
             engine_.setMetronome(
-                params.value("enabled", false),
-                params.value("volumeDb", -6.0f),
-                params.value("tempoBpm", 120.0)
+                jsonBool(params, "enabled", false),
+                jsonFloat(params, "volumeDb", -6.0f),
+                jsonDouble(params, "tempoBpm", 120.0)
             );
             return okResp({{"updated", true}});
         }
         if (method == "record.start") {
-            const std::string wavPath = params.value("outputPath", "");
-            const uint64_t trackId = params.value("trackId", uint64_t{0});
+            const std::string wavPath = jsonStr(params, "outputPath");
+            const uint64_t trackId = jsonU64(params, "trackId", 0u);
             std::string err;
             if (!engine_.startRecording(wavPath, trackId, err)) {
                 return errResp("record_error", err);
             }
-            return okResp({{"recording", true}, {"outputPath", wavPath}});
+            return okResp({
+                {"recording", true},
+                {"outputPath", wavPath},
+                {"recordStartSample", engine_.recordStartSample()},
+                {"sampleRate", engine_.sampleRate()}
+            });
         }
         if (method == "record.stop") {
-            const bool loadSource = params.value("loadIntoSourceCache", true);
-            const std::string newSourceId = params.value("sourceId", "");
+            const bool loadSource = jsonBool(params, "loadIntoSourceCache", true);
+            const std::string newSourceId = jsonStr(params, "sourceId");
             const auto res = engine_.stopRecording(loadSource, newSourceId);
             if (!res.ok) return errResp("record_stop_error", res.errorMessage);
             return okResp({
@@ -742,8 +1019,8 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             });
         }
         if (method == "audio.loadSource") {
-            const std::string sourceId = params.value("sourceId", "");
-            const std::string filePath = params.value("filePath", "");
+            const std::string sourceId = jsonStr(params, "sourceId");
+            const std::string filePath = jsonStr(params, "filePath");
             std::string err;
             size_t frames = 0;
             uint32_t origRate = 0;
@@ -753,10 +1030,10 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             return okResp({{"sourceId", sourceId}, {"frameCount", frames}, {"originalSampleRate", origRate}});
         }
         if (method == "audio.getPeaks") {
-            const std::string sourceId = params.value("sourceId", "");
-            const int64_t startSample = params.value("startSample", int64_t{0});
-            const int64_t endSample = params.value("endSample", int64_t{-1});
-            const uint32_t numBins = params.value("numBins", 512u);
+            const std::string sourceId = jsonStr(params, "sourceId");
+            const int64_t startSample = jsonI64(params, "startSample", 0);
+            const int64_t endSample = jsonI64(params, "endSample", -1);
+            const uint32_t numBins = std::min(jsonU32(params, "numBins", 512u), kMaxPeakBins);
             std::vector<PeakPair> peaks;
             if (!engine_.getPeaks(sourceId, startSample, endSample, numBins, peaks)) {
                 return errResp("source_not_found", "Source not loaded: " + sourceId);
@@ -768,15 +1045,15 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             return okResp({{"peaks", arr}});
         }
         if (method == "project.syncGraph") {
-            const uint32_t sr = params.value("sampleRate", 48000u);
-            const double bpm = params.value("tempoBpm", 120.0);
-            const bool metroOn = params.value("metronomeEnabled", false);
-            const float metroDb = params.value("metronomeVolumeDb", -6.0f);
-            const bool loopOn = params.value("loopEnabled", false);
-            const int64_t loopStart = params.value("loopStartSamples", int64_t{0});
-            const int64_t loopEnd = params.value("loopEndSamples", int64_t{0});
-            const float masterDb = params.value("masterVolumeDb", 0.0f);
-            const bool refAudition = params.value("referenceAuditionActive", false);
+            const uint32_t sr = jsonU32(params, "sampleRate", 48000u);
+            const double bpm = jsonDouble(params, "tempoBpm", 120.0);
+            const bool metroOn = jsonBool(params, "metronomeEnabled", false);
+            const float metroDb = jsonFloat(params, "metronomeVolumeDb", -6.0f);
+            const bool loopOn = jsonBool(params, "loopEnabled", false);
+            const int64_t loopStart = jsonI64(params, "loopStartSamples", 0);
+            const int64_t loopEnd = jsonI64(params, "loopEndSamples", 0);
+            const float masterDb = jsonFloat(params, "masterVolumeDb", 0.0f);
+            const bool refAudition = jsonBool(params, "referenceAuditionActive", false);
             const MasteringParams mastering = (params.contains("mastering") && params["mastering"].is_object())
                 ? parseMasteringJson(params["mastering"])
                 : MasteringParams{};
@@ -784,28 +1061,31 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             std::vector<TrackState> tracks;
             if (params.contains("tracks") && params["tracks"].is_array()) {
                 for (const auto& tj : params["tracks"]) {
+                    if (!tj.is_object()) continue;
                     TrackState t;
-                    t.id = tj.value("id", uint64_t{0});
-                    t.name = tj.value("name", "");
-                    t.volumeDb = tj.value("volumeDb", 0.0f);
-                    t.pan = tj.value("pan", 0.0f);
-                    t.mute = tj.value("mute", false);
-                    t.solo = tj.value("solo", false);
-                    t.armed = tj.value("armed", false);
-                    t.monitorInput = tj.value("monitorInput", false);
-                    t.isReference = tj.value("isReference", false);
-                    t.inputGainDb = tj.value("inputGainDb", 0.0f);
-                    t.sendReverb = tj.value("sendReverb", 0.0f);
-                    t.sendDelay = tj.value("sendDelay", 0.0f);
+                    t.id = jsonU64(tj, "id", 0u);
+                    t.name = jsonStr(tj, "name");
+                    t.volumeDb = jsonFloat(tj, "volumeDb", 0.0f);
+                    t.pan = jsonFloat(tj, "pan", 0.0f);
+                    t.mute = jsonBool(tj, "mute", false);
+                    t.solo = jsonBool(tj, "solo", false);
+                    t.armed = jsonBool(tj, "armed", false);
+                    t.monitorInput = jsonBool(tj, "monitorInput", false);
+                    t.isReference = jsonBool(tj, "isReference", false);
+                    t.inputGainDb = jsonFloat(tj, "inputGainDb", 0.0f);
+                    t.sendReverb = jsonFloat(tj, "sendReverb", 0.0f);
+                    t.sendDelay = jsonFloat(tj, "sendDelay", 0.0f);
                     if (tj.contains("automation") && tj["automation"].is_array()) {
                         for (const auto& aj : tj["automation"]) {
+                            if (!aj.is_object()) continue;
                             AutomationLane lane;
-                            lane.param = aj.value("param", "");
+                            lane.param = jsonStr(aj, "param");
                             if (aj.contains("points") && aj["points"].is_array()) {
                                 for (const auto& pj : aj["points"]) {
+                                    if (!pj.is_object()) continue;
                                     AutomationPoint pt;
-                                    pt.samplePos = pj.value("samplePos", int64_t{0});
-                                    pt.value = pj.value("value", 0.0f);
+                                    pt.samplePos = jsonI64(pj, "samplePos", 0);
+                                    pt.value = jsonFloat(pj, "value", 0.0f);
                                     lane.points.push_back(pt);
                                 }
                             }
@@ -814,97 +1094,78 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
                     }
                     if (tj.contains("effects") && tj["effects"].is_object()) {
                         const auto& ej = tj["effects"];
-                        t.effects.bypassAll = ej.value("bypassAll", false);
-                        if (ej.contains("gate") && ej["gate"].is_object()) {
-                            const auto& g = ej["gate"];
-                            t.effects.gate.enabled = g.value("enabled", false);
-                            t.effects.gate.thresholdDb = g.value("thresholdDb", -48.0f);
-                            t.effects.gate.attackMs = g.value("attackMs", 2.0f);
-                            t.effects.gate.holdMs = g.value("holdMs", 60.0f);
-                            t.effects.gate.releaseMs = g.value("releaseMs", 140.0f);
-                            t.effects.gate.rangeDb = g.value("rangeDb", -36.0f);
+                        t.effects.bypassAll = jsonBool(ej, "bypassAll", false);
+                        if (auto it = ej.find("gate"); it != ej.end() && it->is_object()) {
+                            t.effects.gate.enabled = jsonBool(*it, "enabled", false);
+                            t.effects.gate.thresholdDb = jsonFloat(*it, "thresholdDb", -48.0f);
+                            t.effects.gate.attackMs = jsonFloat(*it, "attackMs", 2.0f);
+                            t.effects.gate.holdMs = jsonFloat(*it, "holdMs", 60.0f);
+                            t.effects.gate.releaseMs = jsonFloat(*it, "releaseMs", 140.0f);
+                            t.effects.gate.rangeDb = jsonFloat(*it, "rangeDb", -36.0f);
                         }
-                        if (ej.contains("eq") && ej["eq"].is_object()) {
-                            const auto& q = ej["eq"];
-                            t.effects.eq.enabled = q.value("enabled", false);
-                            auto parseBand = [&](const char* key, EqBandParams& b) {
-                                if (q.contains(key) && q[key].is_object()) {
-                                    b.enabled = q[key].value("enabled", true);
-                                    b.freqHz = q[key].value("freqHz", b.freqHz);
-                                    b.gainDb = q[key].value("gainDb", 0.0);
-                                    b.q = q[key].value("q", b.q);
-                                }
-                            };
-                            parseBand("hpf", t.effects.eq.hpf);
-                            parseBand("lowShelf", t.effects.eq.lowShelf);
-                            parseBand("mid1", t.effects.eq.mid1);
-                            parseBand("mid2", t.effects.eq.mid2);
-                            parseBand("highShelf", t.effects.eq.highShelf);
+                        if (auto it = ej.find("eq"); it != ej.end() && it->is_object()) {
+                            t.effects.eq = parseEqJson(*it);
                         }
-                        if (ej.contains("deEsser") && ej["deEsser"].is_object()) {
-                            const auto& d = ej["deEsser"];
-                            t.effects.deEsser.enabled = d.value("enabled", false);
-                            t.effects.deEsser.freqHz = d.value("freqHz", 6500.0f);
-                            t.effects.deEsser.q = d.value("q", 2.2f);
-                            t.effects.deEsser.thresholdDb = d.value("thresholdDb", -22.0f);
-                            t.effects.deEsser.maxReductionDb = d.value("maxReductionDb", 8.0f);
+                        if (auto it = ej.find("deEsser"); it != ej.end() && it->is_object()) {
+                            t.effects.deEsser.enabled = jsonBool(*it, "enabled", false);
+                            t.effects.deEsser.freqHz = jsonFloat(*it, "freqHz", 6500.0f);
+                            t.effects.deEsser.q = jsonFloat(*it, "q", 2.2f);
+                            t.effects.deEsser.thresholdDb = jsonFloat(*it, "thresholdDb", -22.0f);
+                            t.effects.deEsser.maxReductionDb = jsonFloat(*it, "maxReductionDb", 8.0f);
                         }
-                        if (ej.contains("compressor") && ej["compressor"].is_object()) {
-                            const auto& c = ej["compressor"];
-                            t.effects.compressor.enabled = c.value("enabled", false);
-                            t.effects.compressor.thresholdDb = c.value("thresholdDb", -18.0f);
-                            t.effects.compressor.ratio = c.value("ratio", 3.2f);
-                            t.effects.compressor.attackMs = c.value("attackMs", 8.0f);
-                            t.effects.compressor.releaseMs = c.value("releaseMs", 95.0f);
-                            t.effects.compressor.kneeDb = c.value("kneeDb", 4.0f);
-                            t.effects.compressor.makeupGainDb = c.value("makeupGainDb", 2.5f);
-                            t.effects.compressor.wetDryMix = c.value("wetDryMix", 1.0f);
+                        if (auto it = ej.find("compressor"); it != ej.end() && it->is_object()) {
+                            t.effects.compressor.enabled = jsonBool(*it, "enabled", false);
+                            t.effects.compressor.thresholdDb = jsonFloat(*it, "thresholdDb", -18.0f);
+                            t.effects.compressor.ratio = jsonFloat(*it, "ratio", 3.2f);
+                            t.effects.compressor.attackMs = jsonFloat(*it, "attackMs", 8.0f);
+                            t.effects.compressor.releaseMs = jsonFloat(*it, "releaseMs", 95.0f);
+                            t.effects.compressor.kneeDb = jsonFloat(*it, "kneeDb", 4.0f);
+                            t.effects.compressor.makeupGainDb = jsonFloat(*it, "makeupGainDb", 2.5f);
+                            t.effects.compressor.wetDryMix = jsonFloat(*it, "wetDryMix", 1.0f);
                         }
-                        if (ej.contains("saturation") && ej["saturation"].is_object()) {
-                            const auto& s = ej["saturation"];
-                            t.effects.saturation.enabled = s.value("enabled", false);
-                            t.effects.saturation.driveDb = s.value("driveDb", 3.0f);
-                            t.effects.saturation.warmth = s.value("warmth", 0.3f);
-                            t.effects.saturation.toneHz = s.value("toneHz", 14000.0f);
-                            t.effects.saturation.wetDryMix = s.value("wetDryMix", 0.45f);
+                        if (auto it = ej.find("saturation"); it != ej.end() && it->is_object()) {
+                            t.effects.saturation.enabled = jsonBool(*it, "enabled", false);
+                            t.effects.saturation.driveDb = jsonFloat(*it, "driveDb", 3.0f);
+                            t.effects.saturation.warmth = jsonFloat(*it, "warmth", 0.3f);
+                            t.effects.saturation.toneHz = jsonFloat(*it, "toneHz", 14000.0f);
+                            t.effects.saturation.wetDryMix = jsonFloat(*it, "wetDryMix", 0.45f);
                         }
-                        if (ej.contains("delay") && ej["delay"].is_object()) {
-                            const auto& dl = ej["delay"];
-                            t.effects.delay.enabled = dl.value("enabled", false);
-                            t.effects.delay.delayMsL = dl.value("delayMsL", 240.0f);
-                            t.effects.delay.delayMsR = dl.value("delayMsR", 360.0f);
-                            t.effects.delay.pingPong = dl.value("pingPong", true);
-                            t.effects.delay.feedback = dl.value("feedback", 0.25f);
-                            t.effects.delay.lowCutHz = dl.value("lowCutHz", 250.0f);
-                            t.effects.delay.highCutHz = dl.value("highCutHz", 5500.0f);
-                            t.effects.delay.wetDryMix = dl.value("wetDryMix", 0.16f);
+                        if (auto it = ej.find("delay"); it != ej.end() && it->is_object()) {
+                            t.effects.delay.enabled = jsonBool(*it, "enabled", false);
+                            t.effects.delay.delayMsL = jsonFloat(*it, "delayMsL", 240.0f);
+                            t.effects.delay.delayMsR = jsonFloat(*it, "delayMsR", 360.0f);
+                            t.effects.delay.pingPong = jsonBool(*it, "pingPong", true);
+                            t.effects.delay.feedback = jsonFloat(*it, "feedback", 0.25f);
+                            t.effects.delay.lowCutHz = jsonFloat(*it, "lowCutHz", 250.0f);
+                            t.effects.delay.highCutHz = jsonFloat(*it, "highCutHz", 5500.0f);
+                            t.effects.delay.wetDryMix = jsonFloat(*it, "wetDryMix", 0.16f);
                         }
-                        if (ej.contains("reverb") && ej["reverb"].is_object()) {
-                            const auto& r = ej["reverb"];
-                            t.effects.reverb.enabled = r.value("enabled", false);
-                            t.effects.reverb.roomSize = r.value("roomSize", 0.55f);
-                            t.effects.reverb.damping = r.value("damping", 0.45f);
-                            t.effects.reverb.preDelayMs = r.value("preDelayMs", 22.0f);
-                            t.effects.reverb.lowCutHz = r.value("lowCutHz", 180.0f);
-                            t.effects.reverb.width = r.value("width", 0.85f);
-                            t.effects.reverb.wetDryMix = r.value("wetDryMix", 0.20f);
+                        if (auto it = ej.find("reverb"); it != ej.end() && it->is_object()) {
+                            t.effects.reverb.enabled = jsonBool(*it, "enabled", false);
+                            t.effects.reverb.roomSize = jsonFloat(*it, "roomSize", 0.55f);
+                            t.effects.reverb.damping = jsonFloat(*it, "damping", 0.45f);
+                            t.effects.reverb.preDelayMs = jsonFloat(*it, "preDelayMs", 22.0f);
+                            t.effects.reverb.lowCutHz = jsonFloat(*it, "lowCutHz", 180.0f);
+                            t.effects.reverb.width = jsonFloat(*it, "width", 0.85f);
+                            t.effects.reverb.wetDryMix = jsonFloat(*it, "wetDryMix", 0.20f);
                         }
                     }
                     if (tj.contains("clips") && tj["clips"].is_array()) {
                         for (const auto& cj : tj["clips"]) {
+                            if (!cj.is_object()) continue;
                             AudioClip c;
-                            c.id = cj.value("id", uint64_t{0});
-                            c.sourceId = cj.value("sourceId", "");
-                            c.sourceOffsetSamples = cj.value("sourceOffsetSamples", int64_t{0});
-                            c.timelineStartSamples = cj.value("timelineStartSamples", int64_t{0});
-                            c.durationSamples = cj.value("durationSamples", int64_t{0});
-                            c.gainDb = cj.value("gainDb", 0.0f);
-                            c.fadeInSamples = cj.value("fadeInSamples", int64_t{0});
-                            c.fadeOutSamples = cj.value("fadeOutSamples", int64_t{0});
-                            c.fadeCurve = (cj.value("fadeCurve", "equal_power") == "linear")
+                            c.id = jsonU64(cj, "id", 0u);
+                            c.sourceId = jsonStr(cj, "sourceId");
+                            c.sourceOffsetSamples = jsonI64(cj, "sourceOffsetSamples", 0);
+                            c.timelineStartSamples = jsonI64(cj, "timelineStartSamples", 0);
+                            c.durationSamples = jsonI64(cj, "durationSamples", 0);
+                            c.gainDb = jsonFloat(cj, "gainDb", 0.0f);
+                            c.fadeInSamples = jsonI64(cj, "fadeInSamples", 0);
+                            c.fadeOutSamples = jsonI64(cj, "fadeOutSamples", 0);
+                            c.fadeCurve = (jsonStr(cj, "fadeCurve", "equal_power") == "linear")
                                 ? ClipFadeCurve::Linear
                                 : ClipFadeCurve::EqualPower;
-                            c.muted = cj.value("muted", false);
+                            c.muted = jsonBool(cj, "muted", false);
                             t.clips.push_back(std::move(c));
                         }
                     }
@@ -928,17 +1189,18 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             return okResp({{"synced", true}});
         }
         if (method == "audio.analyzeSong" || method == "audio.measureMixLoudness" || method == "audio.exportMastered") {
-            return handleMasteringAndAnalysisRpc(method, params.dump(), id.dump());
+            return handleMasteringAndAnalysisRpc(method, safeDump(params), safeDump(id));
         }
         if (method == "audio.exportWav") {
             ExportWavRequest er;
-            er.outputPath = params.value("outputPath", "");
-            er.sampleRate = params.value("sampleRate", 48000u);
-            er.bitDepth = parseBitDepth(params.value("bitDepth", 24));
-            er.channels = params.value("channels", 2u);
-            er.applyDither = params.value("applyDither", true);
-            er.startSample = params.value("startSample", int64_t{0});
-            er.endSample = params.value("endSample", int64_t{-1});
+            er.outputPath = jsonStr(params, "outputPath");
+            er.sampleRate = jsonU32(params, "sampleRate", 48000u);
+            er.bitDepth = parseBitDepth(jsonInt(params, "bitDepth", 24));
+            er.channels = jsonU32(params, "channels", 2u);
+            er.applyDither = jsonBool(params, "applyDither", true);
+            er.startSample = jsonI64(params, "startSample", 0);
+            er.endSample = jsonI64(params, "endSample", -1);
+            er.honorReferenceAudition = jsonBool(params, "honorReferenceAudition", false);
 
             const auto res = engine_.exportWav(er, nullptr);
             if (!res.ok) return errResp("export_error", res.errorMessage);
@@ -949,9 +1211,9 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             });
         }
         if (method == "audio.analyzeClipMetrics") {
-            const std::string sourceId = params.value("sourceId", "");
-            const int64_t startSample = params.value("startSample", int64_t{0});
-            const int64_t endSample = params.value("endSample", int64_t{-1});
+            const std::string sourceId = jsonStr(params, "sourceId");
+            const int64_t startSample = jsonI64(params, "startSample", 0);
+            const int64_t endSample = jsonI64(params, "endSample", -1);
             ClipAnalysisMetrics m;
             if (!engine_.analyzeClipMetrics(sourceId, startSample, endSample, m)) {
                 return errResp("source_not_found", "Source not loaded: " + sourceId);
@@ -965,12 +1227,12 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             });
         }
         if (method == "audio.denoiseWav") {
-            const std::string inputPath = params.value("inputPath", "");
-            const std::string outputPath = params.value("outputPath", "");
-            const int64_t noiseStart = params.value("noiseStartSample", int64_t{0});
-            const int64_t noiseEnd = params.value("noiseEndSample", int64_t{0});
-            const float strength = params.value("strength", 0.7f);
-            const float floorDb = params.value("floorDb", -28.0f);
+            const std::string inputPath = jsonStr(params, "inputPath");
+            const std::string outputPath = jsonStr(params, "outputPath");
+            const int64_t noiseStart = jsonI64(params, "noiseStartSample", 0);
+            const int64_t noiseEnd = jsonI64(params, "noiseEndSample", 0);
+            const float strength = jsonFloat(params, "strength", 0.7f);
+            const float floorDb = jsonFloat(params, "floorDb", -28.0f);
             std::string err;
             const auto res = engine_.denoiseWavFile(inputPath, outputPath, noiseStart, noiseEnd, strength, floorDb, err);
             if (!res.ok) return errResp("denoise_error", err);
@@ -983,14 +1245,16 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             });
         }
         if (method.rfind("vocal.", 0) == 0) {
-            return handleVocalRpc(method, params.dump(), id.dump());
+            return handleVocalRpc(method, safeDump(params), safeDump(id));
         }
         if (method.rfind("midi.", 0) == 0 || method == "audio.batchExportStems") {
-            return handleMidiAndBatchRpc(method, params.dump(), id.dump());
+            return handleMidiAndBatchRpc(method, safeDump(params), safeDump(id));
         }
         return errResp("unknown_method", "Unknown RPC method: " + method);
     } catch (const std::exception& e) {
         return errResp("internal_error", e.what());
+    } catch (...) {
+        return errResp("internal_error", "Unknown internal error.");
     }
 }
 

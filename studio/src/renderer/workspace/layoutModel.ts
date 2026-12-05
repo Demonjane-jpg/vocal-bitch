@@ -35,9 +35,10 @@ export function createWidgetLeaf(
 }
 
 export function normalizeSizes(sizes: number[]): number[] {
+  if (sizes.length === 0) return [];
   const safe = sizes.map((s) => (Number.isFinite(s) && s > 0.05 ? s : 0.05));
   const sum = safe.reduce((acc, s) => acc + s, 0);
-  if (sum <= 0) return safe.map(() => 1 / safe.length);
+  if (sum <= 0 || !Number.isFinite(sum)) return safe.map(() => 1 / safe.length);
   return safe.map((s) => s / sum);
 }
 
@@ -55,6 +56,18 @@ export function findWidgetInNode(node: DockNode | null, widgetId: string): Widge
   for (const child of node.children) {
     const found = findWidgetInNode(child, widgetId);
     if (found) return found;
+  }
+  return null;
+}
+
+function findNodeById(node: DockNode | null, id: string): DockNode | null {
+  if (!node) return null;
+  if (node.id === id) return node;
+  if (node.kind === 'split') {
+    for (const c of node.children) {
+      const hit = findNodeById(c, id);
+      if (hit) return hit;
+    }
   }
   return null;
 }
@@ -166,6 +179,15 @@ function insertRelativeToNode(
         };
         return { inserted: true, node: tabNode };
       }
+      // SplitNode dropped on 'center': attach to its first child as a tab if possible
+      if (node.kind === 'split' && node.children.length > 0) {
+        const firstRes = insertRelativeToNode(node.children[0], node.children[0].id, incoming, 'center');
+        if (firstRes.inserted) {
+          const nextChildren = [...node.children];
+          nextChildren[0] = firstRes.node;
+          return { inserted: true, node: { ...node, children: nextChildren } };
+        }
+      }
     }
 
     const orientation: 'horizontal' | 'vertical' =
@@ -201,7 +223,8 @@ function insertRelativeToNode(
 
 /**
  * Docks a widget into a target node or workspace edge.
- * If the widget already exists in the tree, it is removed & reflowed first.
+ * If the widget already exists in the tree, it is removed & reflowed first
+ * (remapping targetId if removing it collapsed a 2-tab TabGroup).
  */
 export function dockWidgetInTree(
   root: DockNode | null,
@@ -209,6 +232,20 @@ export function dockWidgetInTree(
   targetId: string | null,
   zone: DockDropZone
 ): DockNode {
+  let effectiveTargetId = targetId;
+  if (root && targetId) {
+    const targetNode = findNodeById(root, targetId);
+    if (
+      targetNode &&
+      targetNode.kind === 'tabs' &&
+      targetNode.tabs.length === 2 &&
+      targetNode.tabs.some((t) => t.id === widget.id)
+    ) {
+      const sibling = targetNode.tabs.find((t) => t.id !== widget.id);
+      if (sibling) effectiveTargetId = sibling.id;
+    }
+  }
+
   const cleaned = root ? removeWidgetFromNode(root, widget.id).root : null;
   if (!cleaned) return widget;
 
@@ -217,11 +254,17 @@ export function dockWidgetInTree(
     zone === 'edge-right' ||
     zone === 'edge-top' ||
     zone === 'edge-bottom' ||
-    !targetId
+    !effectiveTargetId
   ) {
-    const orientation: 'horizontal' | 'vertical' =
-      zone === 'edge-left' || zone === 'edge-right' ? 'horizontal' : 'vertical';
-    const incomingFirst = zone === 'edge-left' || zone === 'edge-top';
+    const isHoriz =
+      zone === 'edge-left' ||
+      zone === 'edge-right' ||
+      zone === 'left' ||
+      zone === 'right' ||
+      zone === 'center';
+    const orientation: 'horizontal' | 'vertical' = isHoriz ? 'horizontal' : 'vertical';
+    const incomingFirst =
+      zone === 'edge-left' || zone === 'edge-top' || zone === 'left' || zone === 'top';
     const children = incomingFirst ? [widget, cleaned] : [cleaned, widget];
     const sizes = incomingFirst ? [0.28, 0.72] : [0.72, 0.28];
     return {
@@ -233,7 +276,7 @@ export function dockWidgetInTree(
     };
   }
 
-  const res = insertRelativeToNode(cleaned, targetId, widget, zone);
+  const res = insertRelativeToNode(cleaned, effectiveTargetId, widget, zone);
   if (res.inserted) return res.node;
 
   return {
@@ -252,24 +295,28 @@ export function resizeSplitInNode(
   deltaFraction: number,
   minFraction = 0.12
 ): DockNode | null {
-  if (!node) return null;
+  if (!node || !Number.isFinite(deltaFraction) || deltaFraction === 0) return node;
   if (node.kind === 'split' && node.id === splitId) {
     if (dividerIndex < 0 || dividerIndex >= node.sizes.length - 1) return node;
-    const nextSizes = [...node.sizes];
+    const nextSizes = normalizeSizes(node.sizes);
     const combined = nextSizes[dividerIndex] + nextSizes[dividerIndex + 1];
     const effectiveMin = Math.min(minFraction, combined * 0.45);
     let left = nextSizes[dividerIndex] + deltaFraction;
     left = Math.max(effectiveMin, Math.min(combined - effectiveMin, left));
     const right = combined - left;
+    if (Math.abs(left - nextSizes[dividerIndex]) < 1e-6) return node;
     nextSizes[dividerIndex] = left;
     nextSizes[dividerIndex + 1] = right;
     return { ...node, sizes: normalizeSizes(nextSizes) };
   }
   if (node.kind === 'split') {
-    return {
-      ...node,
-      children: node.children.map((c) => resizeSplitInNode(c, splitId, dividerIndex, deltaFraction, minFraction)!)
-    };
+    let changed = false;
+    const nextChildren = node.children.map((c) => {
+      const updated = resizeSplitInNode(c, splitId, dividerIndex, deltaFraction, minFraction)!;
+      if (updated !== c) changed = true;
+      return updated;
+    });
+    return changed ? { ...node, children: nextChildren } : node;
   }
   return node;
 }
@@ -277,16 +324,20 @@ export function resizeSplitInNode(
 export function setActiveTabInNode(node: DockNode | null, tabGroupId: string, widgetId: string): DockNode | null {
   if (!node) return null;
   if (node.kind === 'tabs' && node.id === tabGroupId) {
+    if (node.activeWidgetId === widgetId) return node;
     if (node.tabs.some((t) => t.id === widgetId)) {
       return { ...node, activeWidgetId: widgetId };
     }
     return node;
   }
   if (node.kind === 'split') {
-    return {
-      ...node,
-      children: node.children.map((c) => setActiveTabInNode(c, tabGroupId, widgetId)!)
-    };
+    let changed = false;
+    const nextChildren = node.children.map((c) => {
+      const updated = setActiveTabInNode(c, tabGroupId, widgetId)!;
+      if (updated !== c) changed = true;
+      return updated;
+    });
+    return changed ? { ...node, children: nextChildren } : node;
   }
   return node;
 }
@@ -300,6 +351,11 @@ export function locateWidgetInWorkspace(
 } | null {
   const docked = findWidgetInNode(state.mainRoot, widgetId);
   if (docked) return { widget: docked, location: 'docked' };
+
+  if (state.maximized) {
+    const snapHit = findWidgetInNode(state.maximized.snapshotMainRoot, widgetId);
+    if (snapHit) return { widget: snapHit, location: 'docked' };
+  }
 
   const fl = state.floating.find((f) => f.widget.id === widgetId);
   if (fl) return { widget: fl.widget, location: 'floating' };
@@ -322,6 +378,12 @@ export function updateWidgetAnywhere(
   return {
     ...state,
     mainRoot: updateWidgetInNode(state.mainRoot, widgetId, updater),
+    maximized: state.maximized
+      ? {
+          ...state.maximized,
+          snapshotMainRoot: updateWidgetInNode(state.maximized.snapshotMainRoot, widgetId, updater)
+        }
+      : null,
     floating: state.floating.map((f) => (f.widget.id === widgetId ? { ...f, widget: updater(f.widget) } : f)),
     minimized: state.minimized.map((m) => (m.widget.id === widgetId ? { ...m, widget: updater(m.widget) } : m)),
     detachedWindows: state.detachedWindows.map((d) => ({
@@ -337,9 +399,20 @@ export function removeWidgetAnywhere(
 ): { state: WorkspaceLayoutState; removed: WidgetLeafNode | null } {
   let removed: WidgetLeafNode | null = null;
   let nextMain = state.mainRoot;
+  let nextMaximized = state.maximized;
+
   if (state.maximized?.widgetId === widgetId) {
-    nextMain = state.maximized.snapshotMainRoot;
+    const restored = toggleInternalMaximize(state, widgetId);
+    nextMain = restored.mainRoot;
+    nextMaximized = null;
+  } else if (state.maximized) {
+    const snapRes = removeWidgetFromNode(state.maximized.snapshotMainRoot, widgetId);
+    if (snapRes.removed) {
+      removed = snapRes.removed;
+      nextMaximized = { ...state.maximized, snapshotMainRoot: snapRes.root };
+    }
   }
+
   const mainRes = removeWidgetFromNode(nextMain, widgetId);
   if (mainRes.removed) removed = mainRes.removed;
 
@@ -367,16 +440,27 @@ export function removeWidgetAnywhere(
       floating: nextFloating,
       minimized: nextMinimized,
       detachedWindows: nextDetached,
-      maximized: state.maximized?.widgetId === widgetId ? null : state.maximized
+      maximized: nextMaximized
     }
   };
 }
 
 export function toggleInternalMaximize(state: WorkspaceLayoutState, widgetId: string): WorkspaceLayoutState {
   if (state.maximized?.widgetId === widgetId) {
+    // Preserve any property edits to the maximized widget AND any newly docked widgets added while maximized
+    let restored = state.maximized.snapshotMainRoot;
+    const currentWidgets = collectWidgets(state.mainRoot);
+    const snapshotIds = new Set(collectWidgets(restored).map((w) => w.id));
+    for (const cw of currentWidgets) {
+      if (snapshotIds.has(cw.id)) {
+        restored = updateWidgetInNode(restored, cw.id, () => cw);
+      } else {
+        restored = dockWidgetInTree(restored, cw, null, 'edge-right');
+      }
+    }
     return {
       ...state,
-      mainRoot: state.maximized.snapshotMainRoot,
+      mainRoot: restored,
       maximized: null
     };
   }

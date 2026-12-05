@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Optional
 
+import soundfile as sf
+
 from ..job_queue import JobQueue
-from ..model_manager import MILESTONE_A_CATALOG, ModelManager
+from ..model_manager import ModelManager
 from .lyric_tools import parse_performance_tags
+
+_TASK_REQUIRED_CAPABILITY = {
+    "extend": "repaint",
+    "inpaint": "repaint",
+    "cover_remix": "cover",
+}
 
 
 @dataclass
@@ -29,15 +38,34 @@ def submit_song_generation(
     jobs: JobQueue,
     req: SongGenerationRequest,
 ) -> dict:
-    entry = next((m for m in MILESTONE_A_CATALOG if m.id == req.model_id), None)
+    clean_prompt = (req.prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("Generation prompt must not be empty.")
+    if not isinstance(req.duration_sec, int) or isinstance(req.duration_sec, bool) or req.duration_sec < 5 or req.duration_sec > 600:
+        raise ValueError("duration_sec must be an integer between 5 and 600.")
+    tempo = float(req.tempo_bpm)
+    if not math.isfinite(tempo) or tempo < 20.0 or tempo > 300.0:
+        raise ValueError("tempo_bpm must be finite and between 20 and 300.")
+
+    entry = mgr.get_entry(req.model_id)
     if entry is None:
         return {
+            "accepted": False,
             "status": "unknown_model",
             "message": f"Unknown model id '{req.model_id}'.",
         }
 
+    if "text_to_song" not in entry.capabilities:
+        return {
+            "accepted": False,
+            "status": "unsupported_capability",
+            "model_id": entry.id,
+            "message": f"Model '{entry.name}' does not support text-to-song generation.",
+        }
+
     if not entry.commercial_use_allowed and not req.acknowledge_non_commercial:
         return {
+            "accepted": False,
             "status": "license_acknowledgment_required",
             "model_id": entry.id,
             "license": entry.weight_license,
@@ -46,6 +74,7 @@ def submit_song_generation(
 
     if not mgr.is_installed(entry.id):
         return {
+            "accepted": False,
             "status": "model_not_installed",
             "model_id": entry.id,
             "repo_id": entry.repo_id,
@@ -64,7 +93,7 @@ def submit_song_generation(
     async def _run(rec) -> dict:
         rec.stage = f"Loading {entry.id} runtime"
         rec.progress = 0.1
-        # Verify whether the upstream model runtime package (e.g. acestep / heartlib) is installed
+        # Honest runtime check: never report COMPLETED without producing a real audio file.
         if entry.family == "ACE-Step 1.5":
             try:
                 import acestep  # type: ignore  # noqa: F401
@@ -72,31 +101,56 @@ def submit_song_generation(
                 raise RuntimeError(
                     f"Checkpoint exists at {model_path}, but upstream 'acestep' Python package is not installed in this worker environment."
                 ) from exc
-        elif entry.family == "HeartMuLa":
+            raise RuntimeError(
+                f"ACE-Step checkpoint exists at {model_path}, but end-to-end neural WAV inference execution "
+                "adapter is not yet implemented in this worker build."
+            )
+        if entry.family == "HeartMuLa":
             try:
                 import heartlib  # type: ignore  # noqa: F401
             except ImportError as exc:
                 raise RuntimeError(
                     f"Checkpoint exists at {model_path}, but upstream 'heartlib' Python package is not installed in this worker environment."
                 ) from exc
-        else:
             raise RuntimeError(
-                f"Inference adapter for family '{entry.family}' is not installed in this environment."
+                f"HeartMuLa checkpoint exists at {model_path}, but end-to-end neural WAV inference execution "
+                "adapter is not yet implemented in this worker build."
             )
-
-        rec.stage = "Inference ready"
-        return {
-            "model_id": entry.id,
-            "performance_tags": tags,
-            "singable_lyrics": singable_lyrics,
-        }
+        raise RuntimeError(
+            f"Inference adapter for family '{entry.family}' is not installed in this environment."
+        )
 
     rec = jobs.submit(f"generate:{entry.id}", _run)
     return {
+        "accepted": True,
         "status": "queued",
         "job_id": rec.id,
         "performance_tags": tags,
+        "singable_lyrics": singable_lyrics,
+        "params": {
+            "prompt": clean_prompt,
+            "negative_prompt": (req.negative_prompt or "").strip(),
+            "duration_sec": req.duration_sec,
+            "tempo_bpm": tempo,
+            "musical_key": (req.musical_key or "C Minor").strip(),
+            "seed": req.seed,
+        },
     }
+
+
+def _validate_source_wav(source_wav_path: str) -> tuple[Path, float]:
+    if not isinstance(source_wav_path, str) or not source_wav_path.strip() or "\x00" in source_wav_path:
+        raise ValueError("Invalid source WAV path.")
+    src = Path(source_wav_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Source WAV file not found: {source_wav_path}")
+    try:
+        info = sf.info(str(src))
+    except sf.SoundFileError as exc:
+        raise ValueError(f"Invalid or unsupported source audio file: {exc}") from exc
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise ValueError("Source audio file contains no frames.")
+    return src, float(info.duration)
 
 
 def _submit_audio_conditioned_task(
@@ -110,13 +164,21 @@ def _submit_audio_conditioned_task(
     acknowledge_non_commercial: bool = False,
     extra: Optional[dict] = None,
 ) -> dict:
-    src = Path(source_wav_path)
-    if not src.is_file():
-        raise FileNotFoundError(f"Source WAV file not found: {source_wav_path}")
+    _validate_source_wav(source_wav_path)
 
-    entry = next((m for m in MILESTONE_A_CATALOG if m.id == model_id), None)
+    entry = mgr.get_entry(model_id)
     if entry is None:
         return {"accepted": False, "status": "unknown_model", "message": f"Unknown model id '{model_id}'."}
+
+    req_cap = _TASK_REQUIRED_CAPABILITY.get(task_kind)
+    if req_cap and req_cap not in entry.capabilities:
+        return {
+            "accepted": False,
+            "status": "unsupported_capability",
+            "model_id": entry.id,
+            "task": task_kind,
+            "message": f"Model '{entry.name}' does not support '{task_kind}' (requires '{req_cap}').",
+        }
 
     if not entry.commercial_use_allowed and not acknowledge_non_commercial:
         return {
@@ -142,6 +204,8 @@ def _submit_audio_conditioned_task(
 
     tags, singable = parse_performance_tags(lyrics)
     model_path = mgr.models_dir / entry.local_subdir
+    task_params = dict(extra or {})
+    task_params["prompt"] = (prompt or "").strip()
 
     async def _run(rec) -> dict:
         rec.stage = f"Preparing {task_kind} with {entry.id}"
@@ -159,7 +223,7 @@ def _submit_audio_conditioned_task(
         "task": task_kind,
         "performance_tags": tags,
         "singable_lyrics": singable,
-        "params": extra or {},
+        "params": task_params,
     }
 
 
@@ -174,6 +238,11 @@ def submit_song_extension(
     lyrics: str = "",
     acknowledge_non_commercial: bool = False,
 ) -> dict:
+    clean_dir = (direction or "").strip().lower()
+    if clean_dir not in ("append", "prepend"):
+        raise ValueError("direction must be 'append' or 'prepend'.")
+    if not isinstance(duration_sec, int) or isinstance(duration_sec, bool) or duration_sec < 1 or duration_sec > 300:
+        raise ValueError("duration_sec must be an integer between 1 and 300.")
     return _submit_audio_conditioned_task(
         mgr,
         jobs,
@@ -183,7 +252,7 @@ def submit_song_extension(
         prompt=prompt,
         lyrics=lyrics,
         acknowledge_non_commercial=acknowledge_non_commercial,
-        extra={"direction": direction, "duration_sec": duration_sec},
+        extra={"direction": clean_dir, "duration_sec": duration_sec},
     )
 
 
@@ -198,8 +267,17 @@ def submit_section_inpaint(
     lyrics: str = "",
     acknowledge_non_commercial: bool = False,
 ) -> dict:
-    if end_sec <= start_sec:
+    s = float(start_sec)
+    e = float(end_sec)
+    if not (math.isfinite(s) and math.isfinite(e)):
+        raise ValueError("start_sec and end_sec must be finite numbers.")
+    if s < 0.0:
+        raise ValueError("start_sec must be >= 0.")
+    if e <= s:
         raise ValueError("end_sec must be greater than start_sec for section inpainting.")
+    _, audio_dur = _validate_source_wav(source_wav_path)
+    if e > audio_dur + 1e-3:
+        raise ValueError(f"end_sec ({e:.2f}s) exceeds source audio duration ({audio_dur:.2f}s).")
     return _submit_audio_conditioned_task(
         mgr,
         jobs,
@@ -209,7 +287,7 @@ def submit_section_inpaint(
         prompt=prompt,
         lyrics=lyrics,
         acknowledge_non_commercial=acknowledge_non_commercial,
-        extra={"start_sec": start_sec, "end_sec": end_sec},
+        extra={"start_sec": s, "end_sec": e},
     )
 
 
@@ -223,6 +301,9 @@ def submit_cover_remix(
     lyrics: str = "",
     acknowledge_non_commercial: bool = False,
 ) -> dict:
+    strength = float(style_strength)
+    if not math.isfinite(strength) or strength < 0.0 or strength > 1.0:
+        raise ValueError("style_strength must be finite and within [0.0, 1.0].")
     return _submit_audio_conditioned_task(
         mgr,
         jobs,
@@ -232,5 +313,5 @@ def submit_cover_remix(
         prompt=prompt,
         lyrics=lyrics,
         acknowledge_non_commercial=acknowledge_non_commercial,
-        extra={"style_strength": style_strength},
+        extra={"style_strength": strength},
     )

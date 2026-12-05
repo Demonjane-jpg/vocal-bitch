@@ -5,14 +5,14 @@
 #include "vb/dsp/SongAnalyzer.h"
 #include "vb/dsp/SpectralNoiseReducer.h"
 #include "vb/hal/AudioDeviceManager.h"
+#include "vb/io/CrashSafeRecorder.h"
+#include "vb/io/WaveformCache.h"
 #include "vb/midi/MidiEngine.h"
 #include "vb/pitch/PitchDetector.h"
 #include "vb/pitch/PracticeTuner.h"
 #include "vb/pitch/VocalHarmonyEngine.h"
 #include "vb/pitch/VocalPitchProcessor.h"
 #include "vb/pitch/VocalTimeStretcher.h"
-#include "vb/io/CrashSafeRecorder.h"
-#include "vb/io/WaveformCache.h"
 #include "vb/timeline/TimelineModel.h"
 #include "vb/timeline/TimelineRenderer.h"
 
@@ -42,6 +42,7 @@ struct ExportWavRequest {
     int64_t endSample = -1; // -1 = full project end
     float targetLufs = 0.0f; // <= -5.0 enables ITU-R BS.1770-4 loudness normalization pass
     float ceilingDb = -1.0f;
+    bool honorReferenceAudition = false; // Default false prevents accidental export of copyrighted reference track
 };
 
 struct ExportWavResult {
@@ -177,13 +178,15 @@ public:
     void play();
     void pause();
     void stop();
-    void seek(int64_t samplePos);
+    int64_t seek(int64_t samplePos);
     void setLoop(bool enabled, int64_t startSamples, int64_t endSamples);
     void setMetronome(bool enabled, float volumeDb, double tempoBpm);
 
     // Recording
     bool startRecording(const std::string& outputWavPath, uint64_t targetTrackId, std::string& errorOut);
     RecordingStopResult stopRecording(bool loadIntoSourceCache = true, const std::string& newSourceId = "");
+    int64_t recordStartSample() const noexcept { return recordStartSample_.load(std::memory_order_acquire); }
+    uint32_t sampleRate() const noexcept { return atomicSampleRate_.load(std::memory_order_acquire); }
 
     // Offline Export
     ExportWavResult exportWav(const ExportWavRequest& req, std::atomic<bool>* cancelFlag = nullptr);
@@ -192,6 +195,7 @@ public:
     EngineTelemetry getTelemetry() const noexcept;
 
 private:
+    std::unique_ptr<EngineSnapshot> buildSnapshotLocked();
     void publishSnapshot(std::unique_ptr<EngineSnapshot> nextSnapshot);
     void reclaimRetiredSnapshots();
     void audioCallback(
@@ -203,7 +207,6 @@ private:
         double callbackLoadEstimate
     ) noexcept;
 
-    AudioDeviceManager deviceManager_;
     CrashSafeRecorder recorder_;
     TimelineRenderer rtRenderer_;
     MetronomeState rtMetroState_{};
@@ -223,7 +226,7 @@ private:
     std::vector<TrackState> tracks_;
     std::unordered_map<std::string, LoadedSourceEntry> sources_;
 
-    // Lock-free RCU snapshot handoff
+    // Lock-free RCU snapshot handoff (epoch is odd while RT callback executes, even when idle)
     std::atomic<const EngineSnapshot*> activeSnapshot_{nullptr};
     std::atomic<uint64_t> rtEpoch_{0};
     struct RetiredSnapshot {
@@ -234,20 +237,27 @@ private:
     std::unique_ptr<EngineSnapshot> currentOwnedSnapshot_;
     uint64_t nextSnapshotVersion_ = 1;
 
-    // Transport atomics
+    // Transport & status atomics
     std::atomic<bool> isPlaying_{false};
     std::atomic<bool> isRecording_{false};
+    std::atomic<bool> metroResetPending_{false};
     std::atomic<int64_t> playheadSamples_{0};
     std::atomic<int64_t> recordStartSample_{0};
     std::atomic<uint64_t> recordTargetTrackId_{0};
+    std::atomic<uint32_t> activeInputChannelIndex_{0};
+    std::atomic<uint32_t> atomicSampleRate_{48000};
     std::atomic<uint64_t> xrunCount_{0};
 
     // Seqlock-protected telemetry
     mutable std::atomic<uint64_t> telemetrySeq_{0};
     EngineTelemetry telemetryBuffer_{};
 
-    // Scratch buffer for RT input capture conversion (pre-allocated for kMaxBlockFrames * 2)
+    // Scratch buffers for RT audio callback (pre-allocated for kMaxBlockFrames * 2)
     std::vector<float> rtRecordScratch_;
+    std::vector<float> rtStereoScratch_;
+
+    // Declared LAST so AudioDeviceManager stops its RT callback thread BEFORE any other member is destroyed
+    AudioDeviceManager deviceManager_;
 };
 
 } // namespace vb

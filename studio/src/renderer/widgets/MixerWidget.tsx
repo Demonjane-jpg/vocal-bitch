@@ -1,37 +1,57 @@
 import React, { useEffect, useState } from 'react';
+import { Headphones } from 'lucide-react';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import type { EngineTelemetryPayload } from '../../shared/ipcTypes';
 import { projectStore } from '../stores/projectStore';
 import { telemetryStore } from '../stores/telemetryStore';
 
 function linToMeterPct(lin: number): number {
-  if (lin <= 1e-5) return 0;
+  if (!Number.isFinite(lin) || lin <= 1e-5) return 0;
   const db = 20 * Math.log10(lin);
   return Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
 }
 
-export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
+export const MixerWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
   const [telemetry, setTelemetry] = useState<EngineTelemetryPayload>(() => telemetryStore.get());
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
   useEffect(() => telemetryStore.subscribe(setTelemetry), []);
 
+  const visibleTracks =
+    linkedTrackId != null
+      ? projSnap.project.tracks.filter((t) => t.id === linkedTrackId)
+      : projSnap.project.tracks;
+
+  const beginSliderEdit = () => projectStore.pushUndoCheckpoint();
+
   return (
-    <div style={{ display: 'flex', gap: 10, height: '100%', overflowX: 'auto', alignItems: 'stretch' }}>
-      {projSnap.project.tracks.map((track) => {
+    <div
+      className="vb-scroll"
+      style={{ display: 'flex', gap: 8, height: '100%', overflowX: 'auto', overflowY: 'auto', alignItems: 'flex-start' }}
+    >
+      {visibleTracks.map((track) => {
         const meter = telemetry.trackMeters.find((m) => m.trackId === track.id);
         const pctL = linToMeterPct(meter?.peakL ?? 0);
         const pctR = linToMeterPct(meter?.peakR ?? 0);
+        const rmsL = linToMeterPct(meter?.rmsL ?? 0);
+        const rmsR = linToMeterPct(meter?.rmsR ?? 0);
+        const volLane = track.automation.find((a) => a.param === 'volumeDb');
+        const autoState: 'off' | 'fade_in' | 'fade_out' = !volLane || volLane.points.length < 2
+          ? 'off'
+          : volLane.points[volLane.points.length - 1].value > volLane.points[0].value
+          ? 'fade_in'
+          : 'fade_out';
 
         return (
           <div
             key={track.id}
             onClick={() => projectStore.selectTrack(track.id)}
             style={{
-              width: complexity === 'simple' ? 92 : 112,
+              width: complexity === 'simple' ? 92 : 122,
               flexShrink: 0,
-              padding: 8,
+              minHeight: '100%',
+              padding: '6px 7px',
               borderRadius: 12,
               background:
                 projSnap.selectedTrackId === track.id
@@ -43,33 +63,37 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
-              gap: 6
+              gap: 4
             }}
           >
             <div
+              title={track.name}
               style={{
                 fontSize: 11.5,
                 fontWeight: 700,
+                lineHeight: 1.25,
                 width: '100%',
+                flexShrink: 0,
                 textAlign: 'center',
                 whiteSpace: 'nowrap',
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 borderBottom: `2px solid ${track.color}`,
-                paddingBottom: 3
+                paddingBottom: 2
               }}
             >
               {track.name}
             </div>
 
-            <div style={{ display: 'flex', gap: 4 }}>
+            <div style={{ display: 'flex', gap: 3, flexWrap: 'wrap', justifyContent: 'center', flexShrink: 0 }}>
               <button
                 className="vb-btn"
+                title="Mute track"
                 style={{
-                  padding: '2px 6px',
-                  fontSize: 10.5,
+                  padding: '2px 5px',
+                  fontSize: 10,
                   background: track.mute ? 'var(--vb-warning)' : undefined,
-                  color: track.mute ? '#fff' : undefined
+                  color: track.mute ? 'var(--vb-on-accent-text)' : undefined
                 }}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -80,11 +104,12 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
               </button>
               <button
                 className="vb-btn"
+                title="Solo track"
                 style={{
-                  padding: '2px 6px',
-                  fontSize: 10.5,
+                  padding: '2px 5px',
+                  fontSize: 10,
                   background: track.solo ? 'var(--vb-accent-primary)' : undefined,
-                  color: track.solo ? '#fff' : undefined
+                  color: track.solo ? 'var(--vb-on-accent-text)' : undefined
                 }}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -93,11 +118,49 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
               >
                 S
               </button>
+              {!track.isReference && (
+                <>
+                  <button
+                    className="vb-btn"
+                    title="Arm track for recording"
+                    style={{
+                      padding: '2px 5px',
+                      fontSize: 10,
+                      background: track.armed ? 'var(--vb-record)' : undefined,
+                      color: track.armed ? '#fff' : undefined
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      projectStore.updateTrack(track.id, { armed: !track.armed }, true);
+                    }}
+                  >
+                    R
+                  </button>
+                  {complexity !== 'simple' && (
+                    <button
+                      className="vb-btn"
+                      title="Toggle live input monitoring"
+                      style={{
+                        padding: '2px 4px',
+                        fontSize: 10,
+                        background: track.monitorInput ? 'var(--vb-accent-secondary)' : undefined,
+                        color: track.monitorInput ? 'var(--vb-on-accent-text)' : undefined
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        projectStore.updateTrack(track.id, { monitorInput: !track.monitorInput }, true);
+                      }}
+                    >
+                      <Headphones size={10} />
+                    </button>
+                  )}
+                </>
+              )}
             </div>
 
             {/* Pan */}
             {complexity !== 'simple' && (
-              <label style={{ width: '100%', fontSize: 10.5, textAlign: 'center' }}>
+              <label style={{ width: '100%', fontSize: 10, textAlign: 'center', flexShrink: 0 }}>
                 Pan {track.pan === 0 ? 'C' : track.pan < 0 ? `L${Math.round(-track.pan * 100)}` : `R${Math.round(track.pan * 100)}`}
                 <input
                   type="range"
@@ -105,58 +168,86 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
                   max={1}
                   step={0.05}
                   value={track.pan}
+                  onPointerDown={beginSliderEdit}
+                  onClick={(e) => e.stopPropagation()}
                   onChange={(e) => projectStore.updateTrack(track.id, { pan: Number(e.target.value) }, false)}
                   style={{ width: '100%' }}
                 />
               </label>
             )}
 
-            {/* Fader + Live Stereo Meter */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minHeight: 70 }}>
+            {/* Vertical Fader + Live Stereo Peak/RMS Meter */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, height: 64, flexShrink: 0 }}>
               <input
                 type="range"
+                aria-label={`${track.name} volume`}
                 min={-60}
                 max={12}
                 step={0.5}
                 value={track.volumeDb}
+                onPointerDown={beginSliderEdit}
+                onClick={(e) => e.stopPropagation()}
                 onChange={(e) =>
                   projectStore.updateTrack(track.id, { volumeDb: Number(e.target.value) }, false)
                 }
                 style={{
                   writingMode: 'vertical-lr',
                   direction: 'rtl',
-                  height: '100%',
-                  minHeight: 65
+                  width: 22,
+                  height: 60
                 }}
               />
 
-              <div style={{ display: 'flex', gap: 3, height: '100%', minHeight: 65, alignItems: 'flex-end' }}>
-                {[pctL, pctR].map((pct, idx) => (
+              <div style={{ display: 'flex', gap: 3, height: 60, alignItems: 'flex-end' }}>
+                {[
+                  { peak: pctL, rms: rmsL },
+                  { peak: pctR, rms: rmsR }
+                ].map((ch, idx) => (
                   <div
                     key={idx}
                     style={{
-                      width: 7,
+                      position: 'relative',
+                      width: 8,
                       height: '100%',
                       background: 'var(--vb-timeline-bg)',
                       borderRadius: 4,
                       overflow: 'hidden',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      justifyContent: 'flex-end',
                       border: '1px solid var(--vb-border)'
                     }}
                   >
+                    {/* Peak translucent layer */}
                     <div
                       style={{
-                        width: '100%',
-                        height: `${pct}%`,
+                        position: 'absolute',
+                        bottom: 0,
+                        left: 0,
+                        right: 0,
+                        height: `${ch.peak}%`,
+                        opacity: 0.48,
                         background:
-                          pct > 95
+                          ch.peak > 95
                             ? 'var(--vb-meter-red)'
-                            : pct > 78
+                            : ch.peak > 78
                             ? 'var(--vb-meter-yellow)'
                             : 'var(--vb-meter-green)',
                         transition: 'height 40ms linear'
+                      }}
+                    />
+                    {/* RMS solid core */}
+                    <div
+                      style={{
+                        position: 'absolute',
+                        bottom: 0,
+                        left: 0,
+                        right: 0,
+                        height: `${ch.rms}%`,
+                        background:
+                          ch.peak > 95
+                            ? 'var(--vb-meter-red)'
+                            : ch.rms > 78
+                            ? 'var(--vb-meter-yellow)'
+                            : 'var(--vb-meter-green)',
+                        transition: 'height 60ms linear'
                       }}
                     />
                   </div>
@@ -165,8 +256,8 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
             </div>
 
             {/* Aux Sends & Quick Volume Automation */}
-            {complexity !== 'simple' && (
-              <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 2, fontSize: 9.5 }}>
+            {complexity === 'advanced' && !track.isReference && (
+              <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 2, fontSize: 9.5, flexShrink: 0 }}>
                 <label title="Aux Reverb Send">
                   Rev {Math.round((track.sendReverb ?? 0) * 100)}%
                   <input
@@ -175,6 +266,7 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
                     max={1}
                     step={0.05}
                     value={track.sendReverb ?? 0}
+                    onPointerDown={beginSliderEdit}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) =>
                       projectStore.setTrackSends(track.id, { sendReverb: Number(e.target.value) }, false)
@@ -190,6 +282,7 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
                     max={1}
                     step={0.05}
                     value={track.sendDelay ?? 0}
+                    onPointerDown={beginSliderEdit}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) =>
                       projectStore.setTrackSends(track.id, { sendDelay: Number(e.target.value) }, false)
@@ -199,25 +292,37 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
                 </label>
                 <button
                   className="vb-btn"
-                  style={{ padding: '1px 4px', fontSize: 9.5 }}
+                  style={{ padding: '2px 4px', fontSize: 9.5 }}
                   onClick={(e) => {
                     e.stopPropagation();
                     const sr = projSnap.project.sampleRate || 48000;
-                    const cur = track.automation.find((a) => a.param === 'volumeDb');
-                    if (!cur) {
+                    const firstStart =
+                      track.clips.length > 0
+                        ? Math.min(...track.clips.map((c) => c.timelineStartSamples))
+                        : 0;
+                    const lastEnd =
+                      track.clips.length > 0
+                        ? Math.max(...track.clips.map((c) => c.timelineStartSamples + c.durationSamples))
+                        : sr * 4;
+                    const fadeLen = Math.max(sr, Math.min(sr * 2, Math.floor((lastEnd - firstStart) / 2)));
+
+                    if (autoState === 'off') {
+                      const low = Math.min(-18, track.volumeDb - 18);
                       projectStore.setTrackAutomation(track.id, {
                         param: 'volumeDb',
                         points: [
-                          { samplePos: 0, value: -18 },
-                          { samplePos: sr * 2, value: track.volumeDb }
+                          { samplePos: firstStart, value: low },
+                          { samplePos: firstStart + fadeLen, value: track.volumeDb }
                         ]
                       });
-                    } else if (cur.points[0]?.value < 0 && cur.points[cur.points.length - 1]?.value >= -3) {
+                    } else if (autoState === 'fade_in') {
+                      const low = Math.min(-24, track.volumeDb - 24);
+                      const outStart = Math.max(firstStart, lastEnd - fadeLen);
                       projectStore.setTrackAutomation(track.id, {
                         param: 'volumeDb',
                         points: [
-                          { samplePos: 0, value: track.volumeDb },
-                          { samplePos: sr * 4, value: -24 }
+                          { samplePos: outStart, value: track.volumeDb },
+                          { samplePos: Math.max(outStart + sr / 2, lastEnd), value: low }
                         ]
                       });
                     } else {
@@ -226,13 +331,25 @@ export const MixerWidget: React.FC<WidgetProps> = ({ complexity }) => {
                   }}
                   title="Cycle Volume Automation: Fade-In -> Fade-Out -> Off"
                 >
-                  {track.automation.some((a) => a.param === 'volumeDb') ? 'Vol Auto: ON' : 'Vol Auto'}
+                  {autoState === 'off'
+                    ? 'Vol Auto: Off'
+                    : autoState === 'fade_in'
+                    ? 'Auto: Fade In'
+                    : 'Auto: Fade Out'}
                 </button>
               </div>
             )}
 
-            <div style={{ fontSize: 11, fontFamily: 'Consolas, monospace', color: 'var(--vb-text-secondary)' }}>
-              {track.volumeDb.toFixed(1)} dB
+            <div
+              style={{
+                fontSize: 10.5,
+                flexShrink: 0,
+                fontFamily: 'Consolas, monospace',
+                fontVariantNumeric: 'tabular-nums',
+                color: 'var(--vb-text-secondary)'
+              }}
+            >
+              {(Number.isFinite(track.volumeDb) ? track.volumeDb : 0).toFixed(1)} dB
             </div>
           </div>
         );

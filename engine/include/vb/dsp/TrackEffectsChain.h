@@ -26,7 +26,7 @@ struct TrackEffectsParams {
 
 class TrackEffectsChain {
 public:
-    void prepare(uint32_t sampleRate) noexcept;
+    void prepare(uint32_t sampleRate);
     void reset() noexcept;
     void setParams(const TrackEffectsParams& params) noexcept;
     void processBlock(float* interleavedStereo, size_t frameCount, float& gainReductionDbOut) noexcept;

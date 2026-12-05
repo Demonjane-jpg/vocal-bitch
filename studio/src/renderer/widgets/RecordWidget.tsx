@@ -4,166 +4,266 @@ import type { WidgetProps } from '../workspace/widgetRegistry';
 import type { EngineTelemetryPayload } from '../../shared/ipcTypes';
 import { projectStore } from '../stores/projectStore';
 import { telemetryStore } from '../stores/telemetryStore';
+import { workspaceStore } from '../stores/workspaceStore';
 
-export const RecordWidget: React.FC<WidgetProps> = ({ complexity }) => {
+interface StatusMsg {
+  text: string;
+  tone: 'success' | 'warning' | 'error';
+}
+
+const WAVE_HEIGHT = 32;
+
+export const RecordWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
   const [telemetry, setTelemetry] = useState<EngineTelemetryPayload>(() => telemetryStore.get());
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [activeRecMeta, setActiveRecMeta] = useState<{
-    trackId: number;
-    sourceId: string;
-    filePath: string;
-    relativePath: string;
-    startSample: number;
-  } | null>(null);
-  const waveCanvasRef = useRef<HTMLCanvasElement>(null);
+  const [status, setStatus] = useState<StatusMsg | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [waveWidth, setWaveWidth] = useState(360);
 
-  useEffect(() => projectStore.subscribe(setProjSnap), []);
-  useEffect(() => telemetryStore.subscribe(setTelemetry), []);
+  const waveCanvasRef = useRef<HTMLCanvasElement>(null);
+  const waveWrapRef = useRef<HTMLDivElement>(null);
+  const pendingRef = useRef(false);
+  const colorsRef = useRef({ record: '#C92466', accent: '#7B3AC8' });
+
+  useEffect(() => {
+    const readColors = () => {
+      if (typeof document === 'undefined') return;
+      const css = getComputedStyle(document.documentElement);
+      colorsRef.current = {
+        record: css.getPropertyValue('--vb-record').trim() || '#C92466',
+        accent: css.getPropertyValue('--vb-accent-primary').trim() || '#7B3AC8'
+      };
+    };
+    readColors();
+    const unsubProj = projectStore.subscribe(setProjSnap);
+    const unsubTel = telemetryStore.subscribe(setTelemetry);
+    const unsubWs = workspaceStore.subscribe(readColors);
+    return () => {
+      unsubProj();
+      unsubTel();
+      unsubWs();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (complexity === 'simple') return;
+    const el = waveWrapRef.current;
+    if (!el) return;
+    const update = () => {
+      const next = Math.max(180, Math.round(el.clientWidth || 360));
+      setWaveWidth((prev) => (prev === next ? prev : next));
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [complexity]);
 
   useEffect(() => {
     const canvas = waveCanvasRef.current;
     if (!canvas) return;
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const w = waveWidth;
+    const h = WAVE_HEIGHT;
+    const bw = Math.max(1, Math.floor(w * dpr));
+    const bh = Math.max(1, Math.floor(h * dpr));
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const w = canvas.width;
-    const h = canvas.height;
+    ctx.save();
+    ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
 
     const bins = telemetry.liveWave;
-    if (!bins || bins.length === 0) return;
+    if (!Array.isArray(bins) || bins.length === 0) {
+      ctx.restore();
+      return;
+    }
 
-    const style = getComputedStyle(document.documentElement);
-    ctx.strokeStyle = telemetry.isRecording
-      ? style.getPropertyValue('--vb-record').trim() || '#EE4B8C'
-      : style.getPropertyValue('--vb-accent-primary').trim() || '#A66BE8';
+    ctx.strokeStyle = telemetry.isRecording ? colorsRef.current.record : colorsRef.current.accent;
     ctx.lineWidth = 2;
 
     const mid = h / 2;
     const step = w / bins.length;
     ctx.beginPath();
     for (let i = 0; i < bins.length; i++) {
-      const [minV, maxV] = bins[i];
+      const pair = bins[i];
+      const rawMin = Array.isArray(pair) ? pair[0] : 0;
+      const rawMax = Array.isArray(pair) ? pair[1] : 0;
+      const minV = Number.isFinite(rawMin) ? Math.min(1, Math.max(-1, rawMin)) : 0;
+      const maxV = Number.isFinite(rawMax) ? Math.min(1, Math.max(-1, rawMax)) : 0;
       const x = i * step + step * 0.5;
-      const yTop = mid - Math.min(1, Math.max(-1, maxV)) * (mid - 4);
-      const yBot = mid - Math.min(1, Math.max(-1, minV)) * (mid - 4);
+      const yTop = mid - maxV * (mid - 4);
+      const yBot = mid - minV * (mid - 4);
       ctx.moveTo(x, yTop);
       ctx.lineTo(x, Math.abs(yBot - yTop) < 1.5 ? yTop + 1.5 : yBot);
     }
     ctx.stroke();
-  }, [telemetry]);
+    ctx.restore();
+  }, [telemetry.liveWave, telemetry.isRecording, waveWidth, complexity]);
 
+  const recordableTracks = projSnap.project.tracks.filter((t) => !t.isReference);
   const armedTrack =
-    projSnap.project.tracks.find((t) => t.armed) ?? projSnap.project.tracks[0] ?? null;
+    (linkedTrackId != null
+      ? recordableTracks.find((t) => t.id === linkedTrackId && t.armed)
+      : undefined) ??
+    recordableTracks.find((t) => t.armed) ??
+    null;
+
+  const isRecActive = telemetry.isRecording || projSnap.activeRecording !== null;
 
   const handleToggleRecord = async () => {
-    setErrorMsg(null);
-    if (!window.vbApi) return;
-
-    if (telemetry.isRecording) {
-      try {
-        const sid = activeRecMeta?.sourceId || `rec_${Date.now().toString(36)}`;
-        const stopRes = (await window.vbApi.engineCall('record.stop', {
-          loadIntoSourceCache: true,
-          sourceId: sid
-        })) as { filePath: string; framesWritten: number; droppedFrames: number };
-
-        if (activeRecMeta && stopRes.framesWritten > 0) {
-          const takeLabel = `Take (${new Date().toLocaleTimeString()})`;
-          projectStore.addAssetAndClip(
-            activeRecMeta.trackId,
-            {
-              sourceId: activeRecMeta.sourceId,
-              name: takeLabel,
-              relativePath: activeRecMeta.relativePath,
-              absolutePath: stopRes.filePath,
-              sampleRate: projSnap.project.sampleRate,
-              originalSampleRate: projSnap.project.sampleRate,
-              frameCount: stopRes.framesWritten,
-              isOriginalRecording: true,
-              createdAt: new Date().toISOString()
-            },
-            activeRecMeta.startSample
-          );
-          projectStore.addTake(activeRecMeta.trackId, {
-            id: `take_${activeRecMeta.sourceId}`,
-            name: takeLabel,
-            sourceId: activeRecMeta.sourceId,
-            recordedAt: new Date().toISOString(),
-            startSample: activeRecMeta.startSample,
-            durationSamples: stopRes.framesWritten,
-            favorite: false,
-            rejected: false,
-            notes: ''
-          });
-        }
-        setActiveRecMeta(null);
-      } catch (e) {
-        setErrorMsg(e instanceof Error ? e.message : 'Failed to stop recording.');
-      }
-      return;
-    }
-
-    if (!armedTrack) {
-      setErrorMsg('Create or arm a track before recording.');
-      return;
-    }
+    if (pendingRef.current || !window.vbApi) return;
+    pendingRef.current = true;
+    setBusy(true);
+    setStatus(null);
 
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, armedTrack.name);
-      const startSample = telemetry.playheadSamples;
-      await window.vbApi.engineCall('record.start', {
+      if (isRecActive) {
+        if (projectStore.getActiveRecording()) {
+          const outcome = await projectStore.stopAndCommitRecording();
+          if (outcome.committed) {
+            setStatus({
+              text: outcome.message || 'Saved recorded take.',
+              tone: (outcome.droppedFrames ?? 0) > 0 ? 'warning' : 'success'
+            });
+          } else {
+            setStatus({
+              text: outcome.message || 'No input frames captured — verify microphone device.',
+              tone: 'warning'
+            });
+          }
+        } else {
+          // Recording was active without local session metadata (e.g. triggered in another window)
+          await window.vbApi.engineCall('record.stop', {
+            loadIntoSourceCache: false,
+            sourceId: `rec_${Date.now().toString(36)}`
+          });
+          setStatus({
+            text: 'Stopped active engine recording.',
+            tone: 'warning'
+          });
+        }
+        return;
+      }
+
+      if (!armedTrack) {
+        setStatus({
+          text: 'Arm a non-reference track before recording.',
+          tone: 'error'
+        });
+        return;
+      }
+
+      const freshSnap = projectStore.getSnapshot();
+      const target = await window.vbApi.prepareRecordingPath(freshSnap.projectDir, armedTrack.name);
+      const startRes = (await window.vbApi.engineCall('record.start', {
         outputPath: target.filePath,
         trackId: armedTrack.id
-      });
-      setActiveRecMeta({
+      })) as { recordStartSample?: number; sampleRate?: number } | null;
+
+      const actualStart =
+        typeof startRes?.recordStartSample === 'number' && Number.isFinite(startRes.recordStartSample)
+          ? Math.max(0, Math.round(startRes.recordStartSample))
+          : Math.max(0, Math.round(telemetryStore.get().playheadSamples || 0));
+      const actualSr =
+        typeof startRes?.sampleRate === 'number' && startRes.sampleRate > 0
+          ? startRes.sampleRate
+          : telemetryStore.get().sampleRate || freshSnap.project.sampleRate || 48000;
+
+      projectStore.setActiveRecording({
         trackId: armedTrack.id,
         sourceId: target.sourceId,
         filePath: target.filePath,
         relativePath: target.relativePath,
-        startSample
+        startSample: actualStart,
+        sampleRate: actualSr,
+        takeName: `Take (${new Date().toLocaleTimeString()})`
       });
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : 'Unable to start recording.');
+      setStatus({
+        text: e instanceof Error ? e.message : isRecActive ? 'Failed to stop recording.' : 'Unable to start recording.',
+        tone: 'error'
+      });
+    } finally {
+      pendingRef.current = false;
+      setBusy(false);
     }
   };
 
-  const inputPeak = Math.max(telemetry.inputPeakL, telemetry.inputPeakR);
-  const inputPct = Math.min(100, Math.max(0, (20 * Math.log10(Math.max(inputPeak, 1e-5)) + 60) / 60 * 100));
-  const inputDbStr = inputPeak > 1e-5 ? `${(20 * Math.log10(inputPeak)).toFixed(1)} dB` : '-inf';
-  const recSeconds = telemetry.recordedFrames / Math.max(1, telemetry.sampleRate);
+  const peakL = Number.isFinite(telemetry.inputPeakL) ? telemetry.inputPeakL : 0;
+  const peakR = Number.isFinite(telemetry.inputPeakR) ? telemetry.inputPeakR : 0;
+  const inputPeak = Math.max(0, peakL, peakR);
+  const inputDb = 20 * Math.log10(Math.max(inputPeak, 1e-5));
+  const inputPct = Math.min(100, Math.max(0, ((inputDb + 60) / 60) * 100));
+  const inputDbStr = inputPeak > 1e-5 && Number.isFinite(inputDb) ? `${inputDb.toFixed(1)} dB` : '-inf';
+  const safeRate = Number.isFinite(telemetry.sampleRate) && telemetry.sampleRate > 0 ? telemetry.sampleRate : 48000;
+  const safeRecFrames = Number.isFinite(telemetry.recordedFrames) ? Math.max(0, telemetry.recordedFrames) : 0;
+  const recSeconds = safeRecFrames / safeRate;
+  const inputGainDb = armedTrack && Number.isFinite(armedTrack.inputGainDb) ? armedTrack.inputGainDb : 0;
+
+  const statusColor =
+    status?.tone === 'error'
+      ? 'var(--vb-danger)'
+      : status?.tone === 'warning'
+      ? 'var(--vb-warning)'
+      : 'var(--vb-success)';
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, height: '100%' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, height: '100%', minWidth: 0, minHeight: 0 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
         <button
-          onClick={handleToggleRecord}
-          className={`vb-btn ${telemetry.isRecording ? 'vb-btn-record vb-recording-pulse' : 'vb-btn-record'}`}
+          disabled={busy || (!isRecActive && !armedTrack)}
+          onClick={() => void handleToggleRecord()}
+          className={`vb-btn vb-btn-record${isRecActive ? ' vb-recording-pulse' : ''}`}
           style={{
-            width: 58,
-            height: 58,
+            width: 48,
+            height: 48,
             borderRadius: '50%',
             flexShrink: 0,
             padding: 0
           }}
-          title={telemetry.isRecording ? 'Stop Recording' : 'Start Recording'}
+          title={
+            isRecActive
+              ? 'Stop Recording & Commit Take'
+              : armedTrack
+              ? `Start Recording onto ${armedTrack.name}`
+              : 'Arm a track before recording'
+          }
+          aria-label={isRecActive ? 'Stop Recording' : 'Start Recording'}
         >
-          {telemetry.isRecording ? <Square size={22} fill="currentColor" /> : <Mic size={24} />}
+          {isRecActive ? <Square size={22} fill="currentColor" /> : <Mic size={24} />}
         </button>
 
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-            <span style={{ fontSize: 12.5, fontWeight: 700 }}>
-              {telemetry.isRecording
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4 }}>
+            <span
+              style={{
+                fontSize: 12.5,
+                fontWeight: 700,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                minWidth: 0
+              }}
+            >
+              {isRecActive
                 ? `Recording ${recSeconds.toFixed(1)}s...`
                 : armedTrack
-                ? `Target: ${armedTrack.name}`
+                ? `Armed: ${armedTrack.name}`
                 : 'No track armed'}
             </span>
             <span
               style={{
                 fontSize: 11,
                 fontWeight: 700,
+                flexShrink: 0,
+                fontVariantNumeric: 'tabular-nums',
                 color: telemetry.inputClipping ? 'var(--vb-danger)' : 'var(--vb-text-secondary)'
               }}
             >
@@ -200,39 +300,53 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity }) => {
               <AlertTriangle size={12} /> Input clipping detected — lower microphone gain
             </div>
           )}
+
+          {!telemetry.deviceConnected && (
+            <div style={{ marginTop: 3, color: 'var(--vb-text-muted)', fontSize: 10.5 }}>
+              No active audio device — configure microphone in Audio Setup.
+            </div>
+          )}
         </div>
       </div>
 
       {complexity !== 'simple' && (
         <>
-          <canvas
-            ref={waveCanvasRef}
-            width={360}
-            height={48}
-            style={{
-              width: '100%',
-              height: 48,
-              borderRadius: 10,
-              background: 'var(--vb-timeline-bg)',
-              border: '1px solid var(--vb-border)'
-            }}
-          />
+          <div ref={waveWrapRef} style={{ width: '100%', flexShrink: 0, minWidth: 0 }}>
+            <canvas
+              ref={waveCanvasRef}
+              style={{
+                display: 'block',
+                width: '100%',
+                height: WAVE_HEIGHT,
+                borderRadius: 10,
+                background: 'var(--vb-timeline-bg)',
+                border: '1px solid var(--vb-border)'
+              }}
+            />
+          </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <label style={{ fontSize: 11.5, color: 'var(--vb-text-secondary)', display: 'flex', alignItems: 'center', gap: 5 }}>
+            <label style={{ fontSize: 11.5, color: 'var(--vb-text-secondary)', display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
               Arm Track:
               <select
                 className="vb-select"
-                value={armedTrack?.id ?? ''}
+                disabled={isRecActive || busy || recordableTracks.length === 0}
+                value={armedTrack ? String(armedTrack.id) : ''}
                 onChange={(e) => {
-                  const id = Number(e.target.value);
-                  for (const t of projSnap.project.tracks) {
-                    projectStore.updateTrack(t.id, { armed: t.id === id }, false);
+                  const val = e.target.value;
+                  if (!val) {
+                    if (armedTrack) projectStore.updateTrack(armedTrack.id, { armed: false }, false);
+                    return;
+                  }
+                  const id = Number(val);
+                  if (Number.isFinite(id)) {
+                    projectStore.setExclusiveArmedTrack(id);
                   }
                 }}
               >
-                {projSnap.project.tracks.map((t) => (
-                  <option key={t.id} value={t.id}>
+                <option value="">— Disarmed —</option>
+                {recordableTracks.map((t) => (
+                  <option key={t.id} value={String(t.id)}>
                     {t.name}
                   </option>
                 ))}
@@ -256,24 +370,28 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity }) => {
       )}
 
       {complexity === 'advanced' && armedTrack && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5 }}>
-          <span>Input Gain:</span>
+        <div
+          style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}
+          title="Digital input trim is applied to the recorded WAV — keep peaks below 0 dBFS to avoid clipping."
+        >
+          <span>Input Gain (baked into WAV):</span>
           <input
             type="range"
             min={-24}
             max={24}
             step={0.5}
-            value={armedTrack.inputGainDb}
+            value={inputGainDb}
+            onPointerDown={() => projectStore.pushUndoCheckpoint()}
             onChange={(e) =>
               projectStore.updateTrack(armedTrack.id, { inputGainDb: Number(e.target.value) }, false)
             }
           />
-          <span>{armedTrack.inputGainDb.toFixed(1)} dB</span>
+          <span style={{ fontVariantNumeric: 'tabular-nums' }}>{inputGainDb.toFixed(1)} dB</span>
         </div>
       )}
 
-      {errorMsg && (
-        <div style={{ fontSize: 11.5, color: 'var(--vb-danger)', fontWeight: 600 }}>{errorMsg}</div>
+      {status && (
+        <div style={{ fontSize: 11.5, color: statusColor, fontWeight: 600 }}>{status.text}</div>
       )}
     </div>
   );

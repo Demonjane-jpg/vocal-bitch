@@ -19,7 +19,6 @@ export type WidgetTypeId =
   | 'shortcuts_guide'
   | 'voice_profiles'
   | 'ai_generate'
-  | 'ai_remix_studio'
   | 'ai_producer'
   | 'lora_studio'
   | 'vocal_practice'
@@ -151,6 +150,7 @@ export interface WorkspacePresetFile {
   savedAt: string;
   layout?: WorkspaceLayoutState;
   themeId?: string;
+  customThemes?: import('./themeTypes').ThemeTokens[];
   graphicsProfile?: GraphicsPerfProfile;
   background?: BackgroundCustomization;
 }

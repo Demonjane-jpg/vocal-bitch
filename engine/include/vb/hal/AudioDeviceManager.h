@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -92,18 +93,23 @@ public:
     DeviceTestResult testDeviceConfig(const AudioDeviceConfig& config);
 
     bool isStreamRunning() const noexcept { return streamRunning_.load(std::memory_order_acquire); }
+    bool hasCaptureStream() const noexcept { return hasCaptureStream_.load(std::memory_order_acquire); }
     bool wasDeviceDisconnected() const noexcept { return deviceDisconnected_.load(std::memory_order_acquire); }
     AudioDeviceConfig activeConfig() const;
     float estimatedLatencyMs() const noexcept { return estimatedLatencyMs_.load(std::memory_order_acquire); }
 
 private:
+    void stopAndCloseLocked();
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
     mutable std::mutex mutex_;
     AudioDeviceConfig activeConfig_{};
     AudioProcessCallback callback_;
     std::atomic<bool> streamRunning_{false};
+    std::atomic<bool> hasCaptureStream_{false};
     std::atomic<bool> deviceDisconnected_{false};
+    std::atomic<bool> intentionalStop_{false};
     std::atomic<float> estimatedLatencyMs_{0.0f};
 };
 

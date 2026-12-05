@@ -1,11 +1,15 @@
+param(
+    [switch]$SkipEngine
+)
+
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $EngineExe = Join-Path $RepoRoot "engine\build\Release\vb-engine.exe"
 $StudioDir = Join-Path $RepoRoot "studio"
 
-if (-not (Test-Path $EngineExe)) {
-    Write-Host "vb-engine.exe not found; building Release engine first..."
+if (-not $SkipEngine -or -not (Test-Path $EngineExe)) {
+    Write-Host "Ensuring Release vb-engine.exe is up to date..."
     & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build-engine.ps1") -Config Release
     if ($LASTEXITCODE -ne 0) { throw "Failed to build vb-engine.exe" }
 }

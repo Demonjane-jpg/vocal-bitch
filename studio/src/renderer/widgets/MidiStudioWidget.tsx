@@ -12,11 +12,12 @@ export interface MidiNoteUI {
 
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 export function formatMidiNote(n: number): string {
-  const clamped = Math.max(0, Math.min(127, Math.round(n)));
+  const safe = Number.isFinite(n) ? n : 60;
+  const clamped = Math.max(0, Math.min(127, Math.round(safe)));
   return `${NAMES[clamped % 12]}${Math.floor(clamped / 12) - 1}`;
 }
 
-export const MidiStudioWidget: React.FC<WidgetProps> = () => {
+export const MidiStudioWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
   const [notes, setNotes] = useState<MidiNoteUI[]>([
     { noteNumber: 60, velocity: 100, startSec: 0.0, durationSec: 0.5 },
@@ -26,75 +27,97 @@ export const MidiStudioWidget: React.FC<WidgetProps> = () => {
   ]);
   const [instrument, setInstrument] = useState<'piano' | 'synth_pad' | 'bass' | 'pluck'>('piano');
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
+  const [status, setStatus] = useState<{ text: string; isError: boolean } | null>(null);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
   const track =
+    (linkedTrackId != null ? projSnap.project.tracks.find((t) => t.id === linkedTrackId) : undefined) ??
     projSnap.project.tracks.find((t) => t.id === projSnap.selectedTrackId) ??
     projSnap.project.tracks[0];
   const clip =
     track?.clips.find((c) => c.id === projSnap.selectedClipId) ?? track?.clips[0] ?? null;
 
   const extractFromClip = async () => {
-    if (!window.vbApi || !clip) return;
+    if (!window.vbApi || !clip || busy) return;
     setBusy(true);
     setStatus(null);
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, 'extracted_midi');
-      const midPath = target.filePath.replace(/\.wav$/i, '.mid');
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(projSnap.projectDir, 'midi', 'extracted_midi', '.mid')
+        : await window.vbApi.prepareRecordingPath(projSnap.projectDir, 'extracted_midi');
+      const midPath = target.filePath.toLowerCase().endsWith('.mid')
+        ? target.filePath
+        : target.filePath.replace(/\.wav$/i, '') + '.mid';
+
       const res = (await window.vbApi.engineCall('midi.extractFromSource', {
         sourceId: clip.sourceId,
         outputMidiPath: midPath,
         tempoBpm: projSnap.project.tempoBpm || 120
-      })) as { outputMidiPath: string; notes: MidiNoteUI[] };
-      setNotes(res.notes || []);
-      setStatus(`Transcribed ${res.notes.length} note(s) and wrote Standard MIDI File to ${res.outputMidiPath}`);
+      })) as { outputMidiPath: string; notes?: MidiNoteUI[] };
+
+      const list = Array.isArray(res?.notes) ? res.notes : [];
+      setNotes(list);
+      setStatus({
+        text: `Transcribed ${list.length} note(s) and wrote Standard MIDI File to ${res.outputMidiPath}`,
+        isError: false
+      });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'Audio-to-MIDI failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'Audio-to-MIDI failed.', isError: true });
     } finally {
       setBusy(false);
     }
   };
 
   const renderToTrack = async () => {
-    if (!window.vbApi || notes.length === 0) return;
+    if (!window.vbApi || notes.length === 0 || busy) return;
     setBusy(true);
     setStatus(null);
     try {
-      const target = await window.vbApi.prepareRecordingPath(projSnap.projectDir, `midi_${instrument}`);
+      const sanitizedNotes = notes.map((n) => ({
+        noteNumber: Number.isFinite(n.noteNumber) ? Math.max(24, Math.min(108, Math.round(n.noteNumber))) : 60,
+        velocity: Number.isFinite(n.velocity) ? Math.max(1, Math.min(127, Math.round(n.velocity))) : 100,
+        startSec: Number.isFinite(n.startSec) ? Math.max(0, n.startSec) : 0,
+        durationSec: Number.isFinite(n.durationSec) ? Math.max(0.02, Math.min(60, n.durationSec)) : 0.5
+      }));
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(projSnap.projectDir, 'renders', `midi_${instrument}`, '.wav')
+        : await window.vbApi.prepareRecordingPath(projSnap.projectDir, `midi_${instrument}`);
       const sr = projSnap.project.sampleRate || 48000;
       const res = (await window.vbApi.engineCall('midi.renderToWav', {
-        notes,
+        notes: sanitizedNotes,
         instrument,
         sampleRate: sr,
         outputPath: target.filePath
       })) as { outputPath: string; frameCount: number };
 
-      await window.vbApi.engineCall('audio.loadSource', {
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
         sourceId: target.sourceId,
         filePath: res.outputPath
-      });
+      })) as { frameCount?: number; originalSampleRate?: number };
 
-      const newTrackId = projectStore.addTrack(`MIDI ${instrument}`, 'instrumental');
-      projectStore.addAssetAndClip(
-        newTrackId,
+      projectStore.addTrackWithAssetAndClip(
+        `MIDI ${instrument}`,
+        'instrumental',
         {
           sourceId: target.sourceId,
           name: `MIDI (${instrument})`,
           relativePath: target.relativePath,
           absolutePath: res.outputPath,
           sampleRate: sr,
-          originalSampleRate: sr,
-          frameCount: res.frameCount,
+          originalSampleRate: loaded?.originalSampleRate ?? sr,
+          frameCount: Number.isFinite(loaded?.frameCount) ? loaded.frameCount! : res.frameCount,
           isOriginalRecording: false,
           createdAt: new Date().toISOString()
         },
         0
       );
-      setStatus(`Rendered ${notes.length} MIDI note(s) using ${instrument} synth onto new track.`);
+      setStatus({
+        text: `Rendered ${sanitizedNotes.length} MIDI note(s) using ${instrument} synth onto new track.`,
+        isError: false
+      });
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : 'MIDI render failed.');
+      setStatus({ text: e instanceof Error ? e.message : 'MIDI render failed.', isError: true });
     } finally {
       setBusy(false);
     }
@@ -104,9 +127,10 @@ export const MidiStudioWidget: React.FC<WidgetProps> = () => {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: '100%', fontSize: 12 }}>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
         <button className="vb-btn" disabled={!clip || busy} onClick={() => void extractFromClip()}>
-          <AudioWaveform size={13} /> Extract MIDI from Clip
+          <AudioWaveform size={13} /> {busy ? 'Working...' : 'Extract MIDI from Clip'}
         </button>
         <select
+          aria-label="Synth instrument"
           className="vb-select"
           value={instrument}
           onChange={(e) => setInstrument(e.target.value as 'piano' | 'synth_pad' | 'bass' | 'pluck')}
@@ -121,16 +145,27 @@ export const MidiStudioWidget: React.FC<WidgetProps> = () => {
         </button>
       </div>
 
-      {status && <div style={{ fontSize: 11.5, color: 'var(--vb-text-secondary)' }}>{status}</div>}
+      {status && (
+        <div
+          style={{
+            fontSize: 11.5,
+            color: status.isError ? 'var(--vb-danger)' : 'var(--vb-success)',
+            wordBreak: 'break-word'
+          }}
+        >
+          {status.text}
+        </div>
+      )}
 
-      <div className="vb-scroll" style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <div className="vb-scroll" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
         {notes.map((n, idx) => (
           <div
             key={idx}
             style={{
               display: 'flex',
               alignItems: 'center',
-              gap: 6,
+              gap: 5,
+              flexWrap: 'wrap',
               padding: 5,
               borderRadius: 8,
               background: 'var(--vb-surface-muted)',
@@ -146,16 +181,88 @@ export const MidiStudioWidget: React.FC<WidgetProps> = () => {
               max={108}
               value={n.noteNumber}
               onChange={(e) => {
-                const v = Number(e.target.value);
-                setNotes((prev) => prev.map((x, i) => (i === idx ? { ...x, noteNumber: v } : x)));
+                const raw = Number(e.target.value);
+                if (!Number.isFinite(raw)) return;
+                const clamped = Math.max(24, Math.min(108, Math.round(raw)));
+                setNotes((prev) => prev.map((x, i) => (i === idx ? { ...x, noteNumber: clamped } : x)));
               }}
               style={{ width: 54 }}
               title="MIDI Note (24-108)"
             />
-            <span>@{n.startSec.toFixed(2)}s</span>
-            <span>({n.durationSec.toFixed(2)}s)</span>
+            {complexity === 'advanced' ? (
+              <>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                  <span>@</span>
+                  <input
+                    type="number"
+                    className="vb-input"
+                    min={0}
+                    step={0.05}
+                    value={n.startSec}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      if (!Number.isFinite(raw)) return;
+                      setNotes((prev) =>
+                        prev.map((x, i) => (i === idx ? { ...x, startSec: Math.max(0, raw) } : x))
+                      );
+                    }}
+                    style={{ width: 54 }}
+                    title="Start (sec)"
+                  />
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                  <span>dur</span>
+                  <input
+                    type="number"
+                    className="vb-input"
+                    min={0.05}
+                    max={30}
+                    step={0.05}
+                    value={n.durationSec}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      if (!Number.isFinite(raw)) return;
+                      setNotes((prev) =>
+                        prev.map((x, i) =>
+                          i === idx ? { ...x, durationSec: Math.max(0.05, Math.min(30, raw)) } : x
+                        )
+                      );
+                    }}
+                    style={{ width: 54 }}
+                    title="Duration (sec)"
+                  />
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                  <span>vel</span>
+                  <input
+                    type="number"
+                    className="vb-input"
+                    min={1}
+                    max={127}
+                    value={n.velocity}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      if (!Number.isFinite(raw)) return;
+                      setNotes((prev) =>
+                        prev.map((x, i) =>
+                          i === idx ? { ...x, velocity: Math.max(1, Math.min(127, Math.round(raw))) } : x
+                        )
+                      );
+                    }}
+                    style={{ width: 48 }}
+                    title="Velocity (1-127)"
+                  />
+                </label>
+              </>
+            ) : (
+              <>
+                <span>@{(Number.isFinite(n.startSec) ? n.startSec : 0).toFixed(2)}s</span>
+                <span>({(Number.isFinite(n.durationSec) ? n.durationSec : 0).toFixed(2)}s)</span>
+              </>
+            )}
             <button
               className="vb-btn-icon"
+              title="Remove note"
               onClick={() => setNotes((prev) => prev.filter((_, i) => i !== idx))}
               style={{ marginLeft: 'auto' }}
             >
@@ -167,8 +274,13 @@ export const MidiStudioWidget: React.FC<WidgetProps> = () => {
           className="vb-btn"
           style={{ alignSelf: 'flex-start' }}
           onClick={() => {
-            const lastEnd = notes.reduce((m, n) => Math.max(m, n.startSec + n.durationSec), 0);
-            setNotes((prev) => [...prev, { noteNumber: 60, velocity: 100, startSec: lastEnd, durationSec: 0.5 }]);
+            setNotes((prev) => {
+              const lastEnd = prev.reduce(
+                (m, n) => Math.max(m, (Number.isFinite(n.startSec) ? n.startSec : 0) + (Number.isFinite(n.durationSec) ? n.durationSec : 0)),
+                0
+              );
+              return [...prev, { noteNumber: 60, velocity: 100, startSec: Number(lastEnd.toFixed(2)), durationSec: 0.5 }];
+            });
           }}
         >
           <Plus size={12} /> Add Note

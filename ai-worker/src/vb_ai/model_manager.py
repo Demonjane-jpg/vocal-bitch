@@ -4,18 +4,25 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import hashlib
+import hmac
 import os
 from pathlib import Path
-from typing import List
+import re
+from typing import List, Optional
+
+from ._storage_utils import strip_env_path
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_IGNORED_DOWNLOAD_SUFFIXES = (".incomplete", ".lock", ".tmp", ".part")
 
 
 def get_default_models_dir() -> Path:
-    override = os.environ.get("VB_MODELS_DIR")
-    if override:
-        return Path(override)
-    local_app = os.environ.get("LOCALAPPDATA")
-    if local_app:
-        return Path(local_app) / "VocalBitch" / "models"
+    override = strip_env_path("VB_MODELS_DIR")
+    if override is not None:
+        return override
+    local_app = strip_env_path("LOCALAPPDATA")
+    if local_app is not None:
+        return local_app / "VocalBitch" / "models"
     return Path.home() / ".vocalbitch" / "models"
 
 
@@ -123,16 +130,24 @@ MILESTONE_A_CATALOG: List[ModelEntry] = [
         name="Seed-VC Zero-Shot Singing Voice Conversion",
         family="Seed-VC",
         repo_id="Plachtaa/Seed-VC",
-        capabilities=["zero_shot_svc", "personal_voice_profile"],
+        capabilities=[
+            "zero_shot_svc",
+            "personal_voice_profile",
+            "voice_conversion",
+            "singing_voice_conversion",
+        ],
         code_license="GPL-3.0",
         weight_license="Verify per checkpoint",
         commercial_use_allowed=False,
-        license_note="GPL-3.0 codebase; evaluate license compliance or isolate process boundary before redistribution.",
+        license_note=(
+            "GPL-3.0 codebase; verify checkpoint license and obtain explicit vocal-owner consent "
+            "before cloning, conversion, or commercial redistribution."
+        ),
         min_vram_gb=6.0,
         recommended_vram_gb=12.0,
         estimated_disk_gb=3.2,
-        local_subdir="Seed-VC",
-        expected_marker_files=[],
+        local_subdir="seed-vc-singing",
+        expected_marker_files=["config.yml", "model.pth"],
     ),
     ModelEntry(
         id="bs-roformer-viperx",
@@ -150,26 +165,15 @@ MILESTONE_A_CATALOG: List[ModelEntry] = [
         local_subdir="bs-roformer",
         expected_marker_files=[],
     ),
-    ModelEntry(
-        id="seed-vc-singing",
-        name="Seed-VC Zero-Shot Singing Voice Conversion",
-        family="Seed-VC",
-        repo_id="Plachtaa/Seed-VC",
-        capabilities=["voice_conversion", "singing_voice_conversion"],
-        code_license="MIT",
-        weight_license="MIT",
-        commercial_use_allowed=True,
-        license_note="Permissive MIT license; requires explicit vocal-owner consent before cloning or conversion.",
-        min_vram_gb=6.0,
-        recommended_vram_gb=12.0,
-        estimated_disk_gb=2.4,
-        local_subdir="seed-vc-singing",
-        expected_marker_files=["config.yml", "model.pth"],
-    ),
 ]
 
 
 def verify_sha256(file_path: Path, expected_sha256: str) -> bool:
+    clean = (expected_sha256 or "").strip().lower()
+    if not _SHA256_RE.fullmatch(clean):
+        return False
+    if not file_path.is_file():
+        return False
     digest = hashlib.sha256()
     with file_path.open("rb") as f:
         while True:
@@ -177,7 +181,26 @@ def verify_sha256(file_path: Path, expected_sha256: str) -> bool:
             if not chunk:
                 break
             digest.update(chunk)
-    return digest.hexdigest().lower() == expected_sha256.strip().lower()
+    return hmac.compare_digest(digest.hexdigest().lower(), clean)
+
+
+def _has_real_downloaded_file(root: Path) -> bool:
+    """True only when at least one non-hidden, non-incomplete, non-empty file exists."""
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for fname in filenames:
+                if fname.startswith(".") or fname.lower().endswith(_IGNORED_DOWNLOAD_SUFFIXES):
+                    continue
+                fpath = Path(dirpath) / fname
+                try:
+                    if fpath.is_file() and fpath.stat().st_size > 0:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
 
 
 class ModelManager:
@@ -186,27 +209,36 @@ class ModelManager:
     def __init__(self, models_dir: Path | None = None) -> None:
         self.models_dir = models_dir or get_default_models_dir()
         self.models_dir.mkdir(parents=True, exist_ok=True)
-        self._catalog = {m.id: m for m in MILESTONE_A_CATALOG}
+        catalog: dict[str, ModelEntry] = {}
+        for entry in MILESTONE_A_CATALOG:
+            if entry.id in catalog:
+                raise ValueError(f"Duplicate model catalog id: '{entry.id}'")
+            catalog[entry.id] = entry
+        self._catalog = catalog
+
+    def get_entry(self, model_id: str) -> Optional[ModelEntry]:
+        return self._catalog.get(model_id)
 
     def is_installed(self, model_id: str) -> bool:
         entry = self._catalog.get(model_id)
         if not entry:
             return False
         target_dir = self.models_dir / entry.local_subdir
-        if not target_dir.is_dir():
+        try:
+            if not target_dir.is_dir():
+                return False
+            if entry.expected_marker_files:
+                return all(
+                    (target_dir / marker).is_file() and (target_dir / marker).stat().st_size > 0
+                    for marker in entry.expected_marker_files
+                )
+            return _has_real_downloaded_file(target_dir)
+        except OSError:
             return False
-        if entry.expected_marker_files:
-            # Consider installed only if at least one real weight/config file exists and is non-empty
-            for marker in entry.expected_marker_files:
-                p = target_dir / marker
-                if p.is_file() and p.stat().st_size > 0:
-                    return True
-            return False
-        return any(target_dir.iterdir())
 
     def list_models(self) -> list[dict]:
         out = []
-        for entry in MILESTONE_A_CATALOG:
+        for entry in self._catalog.values():
             d = asdict(entry)
             d["installed"] = self.is_installed(entry.id)
             d["local_path"] = str(self.models_dir / entry.local_subdir)

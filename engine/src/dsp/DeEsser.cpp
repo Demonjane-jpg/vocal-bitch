@@ -7,7 +7,7 @@
 namespace vb {
 
 void DeEsser::prepare(uint32_t sampleRate) noexcept {
-    sampleRate_ = sampleRate > 0 ? sampleRate : 48000;
+    sampleRate_ = clampSampleRate(sampleRate);
     sidechainBp_.prepare(sampleRate_);
     splitLp_.prepare(sampleRate_);
     splitHp_.prepare(sampleRate_);
@@ -24,13 +24,21 @@ void DeEsser::reset() noexcept {
 }
 
 void DeEsser::setParams(const DeEsserParams& params) noexcept {
+    const bool reEnabled = !params_.enabled && params.enabled;
     params_ = params;
-    const double fc = std::clamp(static_cast<double>(params_.freqHz), 2500.0, 12000.0);
-    // Bandpass approximation using HighPass -> LowPass or Peak filter? Wait: BiquadFilter has Notch/Peak/HP/LP.
-    // Let's isolate the sibilance band cleanly via splitHp_ (HPF at fc * 0.65) and splitLp_ (LPF at fc * 0.65)!
-    splitLp_.configure(BiquadType::LowPass, fc * 0.65, 0.0, 0.707);
-    splitHp_.configure(BiquadType::HighPass, fc * 0.65, 0.0, 0.707);
-    sidechainBp_.configure(BiquadType::HighPass, fc * 0.75, 0.0, std::clamp(static_cast<double>(params_.q), 0.7, 6.0));
+    if (reEnabled) {
+        reset();
+    }
+    const double maxFc = static_cast<double>(sampleRate_) * 0.45;
+    const double fc = clampFiniteD(static_cast<double>(params_.freqHz), 2000.0, std::min(12000.0, maxFc), 6500.0);
+    const double splitFc = fc * 0.65;
+    const double scQ = clampFiniteD(static_cast<double>(params_.q), 0.7, 6.0, 2.2);
+
+    // LR2 crossover (Q = 0.5): low - high yields flat allpass sum (no +2.04 dB peak or 6 dB/oct bleed).
+    splitLp_.configure(BiquadType::LowPass, splitFc, 0.0, 0.5);
+    splitHp_.configure(BiquadType::HighPass, splitFc, 0.0, 0.5);
+    // Constant 0 dB peak RBJ bandpass detector centered at sibilance frequency fc (no resonant HPF boost).
+    sidechainBp_.configure(BiquadType::BandPass, fc, 0.0, scQ);
 }
 
 void DeEsser::processBlock(float* interleavedStereo, size_t frameCount) noexcept {
@@ -39,19 +47,19 @@ void DeEsser::processBlock(float* interleavedStereo, size_t frameCount) noexcept
     const float sr = static_cast<float>(sampleRate_);
     const float atk = std::exp(-1.0f / std::max(1.0f, 0.0015f * sr));
     const float rel = std::exp(-1.0f / std::max(1.0f, 0.045f * sr));
-    const float threshDb = params_.thresholdDb;
-    const float maxRedDb = std::clamp(params_.maxReductionDb, 0.0f, 24.0f);
+    const float gSmooth = std::exp(-1.0f / std::max(1.0f, 0.0005f * sr));
+    const float threshDb = clampFinite(params_.thresholdDb, -80.0f, 12.0f, -22.0f);
+    const float maxRedDb = clampFinite(params_.maxReductionDb, 0.0f, 24.0f, 8.0f);
 
     for (size_t i = 0; i < frameCount; ++i) {
-        const float inL = interleavedStereo[i * 2 + 0];
-        const float inR = interleavedStereo[i * 2 + 1];
+        const float inL = sanitizeSample(interleavedStereo[i * 2 + 0]);
+        const float inR = sanitizeSample(interleavedStereo[i * 2 + 1]);
 
-        // Sidechain detection on sibilant highs
         float scL = inL, scR = inR;
         sidechainBp_.processStereo(scL, scR);
         const float scLevel = std::max(std::abs(scL), std::abs(scR));
         const float coeff = (scLevel > env_) ? atk : rel;
-        env_ = coeff * env_ + (1.0f - coeff) * scLevel;
+        env_ = sanitizeSample(coeff * env_ + (1.0f - coeff) * scLevel);
 
         const float envDb = linearToDb(env_);
         float targetGain = 1.0f;
@@ -61,15 +69,17 @@ void DeEsser::processBlock(float* interleavedStereo, size_t frameCount) noexcept
             targetGain = dbToLinear(-redDb);
         }
 
-        gain_ = 0.85f * gain_ + 0.15f * targetGain;
+        gain_ = sanitizeSample(gSmooth * gain_ + (1.0f - gSmooth) * targetGain);
+        if (gain_ > 1.0f) gain_ = 1.0f;
 
         float lowL = inL, lowR = inR;
+        float highL = inL, highR = inR;
         splitLp_.processStereo(lowL, lowR);
-        const float highL = inL - lowL;
-        const float highR = inR - lowR;
+        splitHp_.processStereo(highL, highR);
 
-        interleavedStereo[i * 2 + 0] = sanitizeSample(lowL + highL * gain_);
-        interleavedStereo[i * 2 + 1] = sanitizeSample(lowR + highR * gain_);
+        // LR2 inverted high-band recombine: at unity gain_ == 1.0, |H_lp - H_hp| == 1.0 everywhere.
+        interleavedStereo[i * 2 + 0] = sanitizeSample(lowL - highL * gain_);
+        interleavedStereo[i * 2 + 1] = sanitizeSample(lowR - highR * gain_);
     }
 }
 

@@ -2,6 +2,7 @@
 #include "vb/core/Types.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace vb {
 
@@ -15,8 +16,8 @@ constexpr std::array<size_t, AlgorithmicReverb::kNumAllpass> kAllpassTunings44k 
 constexpr size_t kStereoSpread = 23;
 } // namespace
 
-void AlgorithmicReverb::prepare(uint32_t sampleRate) noexcept {
-    sampleRate_ = sampleRate > 0 ? sampleRate : 48000;
+void AlgorithmicReverb::prepare(uint32_t sampleRate) {
+    sampleRate_ = clampSampleRate(sampleRate);
     const double scale = static_cast<double>(sampleRate_) / 44100.0;
 
     const size_t maxPreDelay = static_cast<size_t>(sampleRate_ * 0.12) + 8;
@@ -74,40 +75,51 @@ void AlgorithmicReverb::reset() noexcept {
 }
 
 void AlgorithmicReverb::setParams(const AlgorithmicReverbParams& params) noexcept {
+    const bool reEnabled = !params_.enabled && params.enabled;
     params_ = params;
-    inputLowCut_.configure(BiquadType::HighPass, std::clamp(static_cast<double>(params_.lowCutHz), 20.0, 2000.0), 0.0, 0.707);
+    if (reEnabled) {
+        reset();
+    }
+    const double lowCut = clampFiniteD(static_cast<double>(params_.lowCutHz), 20.0, 2000.0, 180.0);
+    inputLowCut_.configure(BiquadType::HighPass, lowCut, 0.0, kInvSqrt2D);
 }
 
 void AlgorithmicReverb::processBlock(float* interleavedStereo, size_t frameCount) noexcept {
-    if (!params_.enabled || !interleavedStereo || frameCount == 0 || preDelayL_.empty()) return;
+    if (!params_.enabled || !interleavedStereo || frameCount == 0 || preDelayL_.size() < 4) return;
 
-    const float feedback = 0.70f + std::clamp(params_.roomSize, 0.0f, 1.0f) * 0.275f;
-    const float damp1 = std::clamp(params_.damping, 0.0f, 1.0f) * 0.45f;
+    const float sr = static_cast<float>(sampleRate_);
+    const float room = clampFinite(params_.roomSize, 0.0f, 1.0f, 0.55f);
+    const float feedback = 0.70f + room * 0.275f;
+    // Sample-rate-independent damping coefficient calibrated against 44.1 kHz reference.
+    const float damp44 = clampFinite(params_.damping, 0.0f, 1.0f, 0.45f) * 0.45f;
+    const float damp1 = (damp44 > 1e-6f) ? std::pow(damp44, 44100.0f / sr) : 0.0f;
     const float damp2 = 1.0f - damp1;
-    const float width = std::clamp(params_.width, 0.0f, 1.0f);
-    const float wet = std::clamp(params_.wetDryMix, 0.0f, 1.0f);
-    const float dryGain = 1.0f - wet * 0.35f;
-    const float wet1 = wet * (0.5f + width * 0.5f) * 0.03f;
-    const float wet2 = wet * (0.5f - width * 0.5f) * 0.03f;
+    const float width = clampFinite(params_.width, 0.0f, 1.0f, 0.85f);
+    const float wet = clampFinite(params_.wetDryMix, 0.0f, 1.0f, 0.20f);
+    const float dryGain = 1.0f - wet; // True 100% wet at wetDryMix == 1.0 (zero dry leak on aux sends).
+    // Unity-gain Schroeder allpasses eliminate the +17.75 dB Freeverb peak, so normalize 8-comb sum cleanly.
+    const float wetScale = 0.09f;
+    const float wet1 = wet * (0.5f + width * 0.5f) * wetScale;
+    const float wet2 = wet * (0.5f - width * 0.5f) * wetScale;
 
     const size_t preBufLen = preDelayL_.size();
-    const size_t preSamples = std::clamp<size_t>(
-        static_cast<size_t>((params_.preDelayMs * 0.001f) * static_cast<float>(sampleRate_)),
-        0,
+    const float safePreMs = clampFinite(params_.preDelayMs, 0.0f, 120.0f, 22.0f);
+    const size_t preSamples = std::min<size_t>(
+        static_cast<size_t>(safePreMs * 0.001f * sr),
         preBufLen - 2
     );
 
     for (size_t i = 0; i < frameCount; ++i) {
-        const float dryL = interleavedStereo[i * 2 + 0];
-        const float dryR = interleavedStereo[i * 2 + 1];
+        const float dryL = sanitizeSample(interleavedStereo[i * 2 + 0]);
+        const float dryR = sanitizeSample(interleavedStereo[i * 2 + 1]);
 
         float inL = dryL;
         float inR = dryR;
         inputLowCut_.processStereo(inL, inR);
-        const float mono = (inL + inR) * 0.5f;
 
-        preDelayL_[preDelayIdx_] = mono;
-        preDelayR_[preDelayIdx_] = mono;
+        // Preserve stereo imaging across pre-delay with gentle cross-feed for dense tails.
+        preDelayL_[preDelayIdx_] = sanitizeSample(inL * 0.75f + inR * 0.25f);
+        preDelayR_[preDelayIdx_] = sanitizeSample(inR * 0.75f + inL * 0.25f);
         const size_t preRead = (preDelayIdx_ + preBufLen - preSamples) % preBufLen;
         const float delayedInL = preDelayL_[preRead];
         const float delayedInR = preDelayR_[preRead];
@@ -132,18 +144,22 @@ void AlgorithmicReverb::processBlock(float* interleavedStereo, size_t frameCount
             outR += yR;
         }
 
+        // True unity-gain Schroeder allpass: H(z) = (z^-M - g) / (1 - g*z^-M), g = 0.5.
+        constexpr float kApGain = 0.5f;
         for (size_t a = 0; a < kNumAllpass; ++a) {
             auto& al = allpassL_[a];
             const float bufOutL = al.buf[al.idx];
-            al.buf[al.idx] = sanitizeSample(outL + bufOutL * 0.5f);
+            const float newBufL = sanitizeSample(outL + bufOutL * kApGain);
+            al.buf[al.idx] = newBufL;
             al.idx = (al.idx + 1) % al.buf.size();
-            outL = bufOutL - outL;
+            outL = bufOutL - newBufL * kApGain;
 
             auto& ar = allpassR_[a];
             const float bufOutR = ar.buf[ar.idx];
-            ar.buf[ar.idx] = sanitizeSample(outR + bufOutR * 0.5f);
+            const float newBufR = sanitizeSample(outR + bufOutR * kApGain);
+            ar.buf[ar.idx] = newBufR;
             ar.idx = (ar.idx + 1) % ar.buf.size();
-            outR = bufOutR - outR;
+            outR = bufOutR - newBufR * kApGain;
         }
 
         const float finalL = dryL * dryGain + outL * wet1 + outR * wet2;

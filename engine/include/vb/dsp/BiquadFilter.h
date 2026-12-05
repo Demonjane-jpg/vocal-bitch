@@ -10,7 +10,9 @@ enum class BiquadType : uint8_t {
     LowShelf = 2,
     HighShelf = 3,
     Peak = 4,
-    Notch = 5
+    Notch = 5,
+    BandPass = 6,
+    AllPass = 7
 };
 
 /**

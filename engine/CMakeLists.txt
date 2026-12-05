@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(vb_engine VERSION 0.1.0 LANGUAGES CXX)
+project(vb_engine VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -69,7 +69,7 @@ if (WIN32)
 endif()
 
 if (MSVC)
-    target_compile_options(vb_engine_core PRIVATE /W4 /permissive- /EHsc)
+    target_compile_options(vb_engine_core PUBLIC /utf-8 PRIVATE /W4 /permissive- /EHsc)
 else()
     target_compile_options(vb_engine_core PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -80,25 +80,31 @@ add_executable(vb-engine
 target_link_libraries(vb-engine PRIVATE vb_engine_core)
 if (MSVC)
     target_compile_options(vb-engine PRIVATE /W4 /permissive- /EHsc)
-endif()
-
-enable_testing()
-add_executable(vb_engine_tests
-    tests/test_ring_buffer.cpp
-    tests/test_timeline_dsp.cpp
-    tests/test_wav_and_recorder.cpp
-    tests/test_device_enum.cpp
-    tests/test_dsp_effects.cpp
-    tests/test_pitch_and_harmony.cpp
-    tests/test_mastering_and_routing.cpp
-    tests/test_practice_tuner.cpp
-    tests/test_midi_and_batch.cpp
-)
-target_link_libraries(vb_engine_tests PRIVATE vb_engine_core Catch2::Catch2WithMain)
-if (MSVC)
-    target_compile_options(vb_engine_tests PRIVATE /W4 /permissive- /EHsc)
+else()
+    target_compile_options(vb-engine PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 include(CTest)
-include(Catch)
-catch_discover_tests(vb_engine_tests)
+if (BUILD_TESTING)
+    add_executable(vb_engine_tests
+        tests/test_ring_buffer.cpp
+        tests/test_timeline_dsp.cpp
+        tests/test_wav_and_recorder.cpp
+        tests/test_device_enum.cpp
+        tests/test_dsp_effects.cpp
+        tests/test_pitch_and_harmony.cpp
+        tests/test_mastering_and_routing.cpp
+        tests/test_practice_tuner.cpp
+        tests/test_midi_and_batch.cpp
+        tests/test_stress_and_edge_cases.cpp
+    )
+    target_link_libraries(vb_engine_tests PRIVATE vb_engine_core Catch2::Catch2WithMain)
+    if (MSVC)
+        target_compile_options(vb_engine_tests PRIVATE /W4 /permissive- /EHsc)
+    else()
+        target_compile_options(vb_engine_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    include(Catch)
+    catch_discover_tests(vb_engine_tests)
+endif()

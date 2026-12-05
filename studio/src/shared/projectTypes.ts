@@ -489,27 +489,133 @@ export function createDefaultLyrics(): LyricsData {
   };
 }
 
+function deepMergeEq(rawEq?: Partial<TrackEffectsParams['eq']>): TrackEffectsParams['eq'] {
+  const def = createDefaultTrackEffects().eq;
+  if (!rawEq || typeof rawEq !== 'object') return def;
+  return {
+    enabled: rawEq.enabled ?? def.enabled,
+    hpf: { ...def.hpf, ...(rawEq.hpf ?? {}) },
+    lowShelf: { ...def.lowShelf, ...(rawEq.lowShelf ?? {}) },
+    mid1: { ...def.mid1, ...(rawEq.mid1 ?? {}) },
+    mid2: { ...def.mid2, ...(rawEq.mid2 ?? {}) },
+    highShelf: { ...def.highShelf, ...(rawEq.highShelf ?? {}) }
+  };
+}
+
+function deepMergeEffects(rawFx?: Partial<TrackEffectsParams>): TrackEffectsParams {
+  const def = createDefaultTrackEffects();
+  if (!rawFx || typeof rawFx !== 'object') return def;
+  return {
+    bypassAll: rawFx.bypassAll ?? def.bypassAll,
+    gate: { ...def.gate, ...(rawFx.gate ?? {}) },
+    eq: deepMergeEq(rawFx.eq),
+    deEsser: { ...def.deEsser, ...(rawFx.deEsser ?? {}) },
+    compressor: { ...def.compressor, ...(rawFx.compressor ?? {}) },
+    saturation: { ...def.saturation, ...(rawFx.saturation ?? {}) },
+    delay: { ...def.delay, ...(rawFx.delay ?? {}) },
+    reverb: { ...def.reverb, ...(rawFx.reverb ?? {}) }
+  };
+}
+
+function deepMergeMastering(rawM?: Partial<MasteringParams>): MasteringParams {
+  const def = createDefaultMasteringParams();
+  if (!rawM || typeof rawM !== 'object') return def;
+  return {
+    bypassAll: rawM.bypassAll ?? def.bypassAll,
+    eq: rawM.eq
+      ? {
+          enabled: rawM.eq.enabled ?? def.eq.enabled,
+          hpf: { ...def.eq.hpf, ...(rawM.eq.hpf ?? {}) },
+          lowShelf: { ...def.eq.lowShelf, ...(rawM.eq.lowShelf ?? {}) },
+          mid1: { ...def.eq.mid1, ...(rawM.eq.mid1 ?? {}) },
+          mid2: { ...def.eq.mid2, ...(rawM.eq.mid2 ?? {}) },
+          highShelf: { ...def.eq.highShelf, ...(rawM.eq.highShelf ?? {}) }
+        }
+      : def.eq,
+    multiband: {
+      enabled: rawM.multiband?.enabled ?? def.multiband.enabled,
+      low: { ...def.multiband.low, ...(rawM.multiband?.low ?? {}) },
+      mid: { ...def.multiband.mid, ...(rawM.multiband?.mid ?? {}) },
+      high: { ...def.multiband.high, ...(rawM.multiband?.high ?? {}) }
+    },
+    imager: { ...def.imager, ...(rawM.imager ?? {}) },
+    limiter: { ...def.limiter, ...(rawM.limiter ?? {}) }
+  };
+}
+
 export function normalizeProjectData(raw: Partial<ProjectData>): ProjectData {
   const base = createDefaultProject(raw.name || 'Untitled Vocal Project');
+  const rawTracks = Array.isArray(raw.tracks) ? raw.tracks : base.tracks;
+  const tracks: ProjectTrack[] = rawTracks.map((t, idx) => {
+    const role: TrackRole =
+      t.role && t.role in TRACK_ROLE_COLORS ? t.role : 'lead_vocal';
+    const clips = Array.isArray(t.clips) ? t.clips : [];
+    return {
+      ...base.tracks[0],
+      ...t,
+      id: Number.isFinite(t.id) ? t.id : idx + 1,
+      name: typeof t.name === 'string' && t.name.length > 0 ? t.name : `Track ${idx + 1}`,
+      role,
+      color: t.color || TRACK_ROLE_COLORS[role],
+      volumeDb: Number.isFinite(t.volumeDb) ? t.volumeDb : 0,
+      pan: Number.isFinite(t.pan) ? Math.max(-1, Math.min(1, t.pan)) : 0,
+      mute: Boolean(t.mute),
+      solo: Boolean(t.solo),
+      armed: Boolean(t.armed),
+      monitorInput: Boolean(t.monitorInput),
+      isReference: t.isReference ?? role === 'reference',
+      inputGainDb: Number.isFinite(t.inputGainDb) ? t.inputGainDb : 0,
+      sendReverb: Number.isFinite(t.sendReverb) ? Math.max(0, Math.min(1, t.sendReverb)) : 0,
+      sendDelay: Number.isFinite(t.sendDelay) ? Math.max(0, Math.min(1, t.sendDelay)) : 0,
+      automation: Array.isArray(t.automation) ? t.automation : [],
+      effects: deepMergeEffects(t.effects),
+      takes: Array.isArray(t.takes) ? t.takes : [],
+      compSegments: Array.isArray(t.compSegments) ? t.compSegments : [],
+      clips
+    };
+  });
+
+  const maxTrackId = tracks.reduce((m, t) => Math.max(m, t.id), 0);
+  const maxClipId = tracks.reduce(
+    (m, t) => t.clips.reduce((cm, c) => Math.max(cm, Number.isFinite(c.id) ? c.id : 0), m),
+    0
+  );
+
+  const rawLyrics = raw.lyrics;
+  const lyrics: LyricsData = rawLyrics && typeof rawLyrics === 'object'
+    ? {
+        sections: Array.isArray(rawLyrics.sections) ? rawLyrics.sections : base.lyrics.sections,
+        versions: Array.isArray(rawLyrics.versions) ? rawLyrics.versions : [],
+        notes: typeof rawLyrics.notes === 'string' ? rawLyrics.notes : ''
+      }
+    : base.lyrics;
+
   return {
     ...base,
     ...raw,
     schemaVersion: 2,
-    referenceAuditionActive: raw.referenceAuditionActive ?? false,
-    mastering: raw.mastering ?? createDefaultMasteringParams(),
-    lyrics: raw.lyrics ?? base.lyrics,
-    generationHistory: raw.generationHistory ?? [],
-    tracks: (raw.tracks ?? base.tracks).map((t) => ({
-      ...t,
-      isReference: t.isReference ?? t.role === 'reference',
-      sendReverb: t.sendReverb ?? 0,
-      sendDelay: t.sendDelay ?? 0,
-      automation: t.automation ?? [],
-      effects: t.effects ?? createDefaultTrackEffects(),
-      takes: t.takes ?? [],
-      compSegments: t.compSegments ?? [],
-      clips: t.clips ?? []
-    }))
+    sampleRate: Number.isFinite(raw.sampleRate) && (raw.sampleRate ?? 0) >= 8000 ? raw.sampleRate! : base.sampleRate,
+    tempoBpm: Number.isFinite(raw.tempoBpm) && (raw.tempoBpm ?? 0) >= 20 ? Math.min(999, raw.tempoBpm!) : base.tempoBpm,
+    timeSignatureNumerator:
+      Number.isFinite(raw.timeSignatureNumerator) && (raw.timeSignatureNumerator ?? 0) >= 1
+        ? Math.round(raw.timeSignatureNumerator!)
+        : base.timeSignatureNumerator,
+    timeSignatureDenominator:
+      Number.isFinite(raw.timeSignatureDenominator) && (raw.timeSignatureDenominator ?? 0) >= 1
+        ? Math.round(raw.timeSignatureDenominator!)
+        : base.timeSignatureDenominator,
+    masterVolumeDb: Number.isFinite(raw.masterVolumeDb) ? raw.masterVolumeDb! : base.masterVolumeDb,
+    metronomeVolumeDb: Number.isFinite(raw.metronomeVolumeDb) ? raw.metronomeVolumeDb! : base.metronomeVolumeDb,
+    loopStartSamples: Number.isFinite(raw.loopStartSamples) ? Math.max(0, Math.round(raw.loopStartSamples!)) : base.loopStartSamples,
+    loopEndSamples: Number.isFinite(raw.loopEndSamples) ? Math.max(0, Math.round(raw.loopEndSamples!)) : base.loopEndSamples,
+    referenceAuditionActive: Boolean(raw.referenceAuditionActive),
+    mastering: deepMergeMastering(raw.mastering),
+    assets: raw.assets && typeof raw.assets === 'object' ? { ...raw.assets } : {},
+    lyrics,
+    generationHistory: Array.isArray(raw.generationHistory) ? raw.generationHistory : [],
+    tracks,
+    nextTrackId: Math.max(Number.isFinite(raw.nextTrackId) ? raw.nextTrackId! : 1, maxTrackId + 1),
+    nextClipId: Math.max(Number.isFinite(raw.nextClipId) ? raw.nextClipId! : 1, maxClipId + 1)
   };
 }
 
