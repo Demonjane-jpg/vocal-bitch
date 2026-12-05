@@ -1,4 +1,5 @@
 # Build & dependency artifacts
+/*.exe
 engine/build/
 engine/out/
 studio/node_modules/

@@ -22,5 +22,16 @@ try {
     Pop-Location
 }
 
+$PortableSrc = Get-ChildItem (Join-Path $StudioDir "dist") -Filter "VocalBitch-*-Portable.exe" |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+if (-not $PortableSrc) {
+    throw "Expected portable executable in studio/dist was not found."
+}
+
+$RootExe = Join-Path $RepoRoot "Vocal Bitch.exe"
+Copy-Item -Path $PortableSrc.FullName -Destination $RootExe -Force
+
 Write-Host "Packaging complete. Outputs:"
 Get-ChildItem (Join-Path $StudioDir "dist") | Select-Object Name, Length | Format-Table -AutoSize
+Write-Host "Root portable executable updated: $RootExe ($($PortableSrc.Length) bytes)"
