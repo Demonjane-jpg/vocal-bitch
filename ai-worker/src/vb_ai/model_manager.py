@@ -42,24 +42,92 @@ class ModelEntry:
     estimated_disk_gb: float
     local_subdir: str
     expected_marker_files: List[str] = field(default_factory=list)
+    alt_marker_sets: List[List[str]] = field(default_factory=list)
 
 
 MILESTONE_A_CATALOG: List[ModelEntry] = [
     ModelEntry(
         id="acestep-v15-xl-turbo",
-        name="ACE-Step 1.5 XL Turbo (4B DiT)",
+        name="ACE-Step 1.5 XL Turbo (4B DiT · 48 kHz)",
         family="ACE-Step 1.5",
-        repo_id="ACE-Step/acestep-v15-xl-turbo",
-        capabilities=["text_to_song", "instrumental", "cover", "repaint", "stem_lego"],
+        repo_id="ACE-Step/acestep-v15-xl-turbo-diffusers",
+        capabilities=["text_to_song", "instrumental", "cover", "repaint", "stem_lego", "neural_sfx"],
         code_license="MIT",
         weight_license="MIT",
         commercial_use_allowed=True,
-        license_note="Permissive MIT license; trained on curated licensed, public-domain & synthetic data.",
+        license_note="Permissive MIT license; 8-step 48 kHz stereo song & vocal diffusion via diffusers AceStepPipeline.",
         min_vram_gb=12.0,
         recommended_vram_gb=24.0,
-        estimated_disk_gb=9.5,
+        estimated_disk_gb=10.3,
         local_subdir="acestep-v15-xl-turbo",
         expected_marker_files=["config.json", "model.safetensors"],
+        alt_marker_sets=[
+            ["model_index.json", "scheduler/scheduler_config.json", "transformer/config.json"],
+        ],
+    ),
+    ModelEntry(
+        id="lavasr-vocal-enhancer",
+        name="LavaSR + UL-UNAS (48 kHz Neural Vocal Restorer)",
+        family="LavaSR",
+        repo_id="TigreGotico/audiosronnx-lavasr",
+        capabilities=["vocal_enhance", "bandwidth_extension", "neural_denoise"],
+        code_license="Apache-2.0",
+        weight_license="Apache-2.0",
+        commercial_use_allowed=True,
+        license_note="Apache 2.0 Vocos bandwidth extender (8-48 kHz -> 48 kHz) + UL-UNAS neural denoiser (~50x realtime).",
+        min_vram_gb=0.0,
+        recommended_vram_gb=0.0,
+        estimated_disk_gb=0.06,
+        local_subdir="vocal-enhancer-onnx",
+        expected_marker_files=["backbone.onnx", "spec_head.onnx"],
+    ),
+    ModelEntry(
+        id="hdemucs-high",
+        name="Hybrid Demucs High (4-Stem Neural Separator)",
+        family="HDemucs",
+        repo_id="torchaudio://HDEMUCS_HIGH_MUSDB_PLUS",
+        capabilities=["stem_separation", "vocal_isolation"],
+        code_license="MIT",
+        weight_license="MIT",
+        commercial_use_allowed=True,
+        license_note="MIT open-source Hybrid Demucs 4-stem separator (vocals, drums, bass, other) via torchaudio CUDA.",
+        min_vram_gb=2.0,
+        recommended_vram_gb=6.0,
+        estimated_disk_gb=0.32,
+        local_subdir="hdemucs-high",
+        expected_marker_files=["hdemucs_ready.json"],
+    ),
+    ModelEntry(
+        id="kokoro-v1-onnx",
+        name="Kokoro-82M v1.0 (Neural Studio TTS)",
+        family="Kokoro",
+        repo_id="github://thewh1teagle/kokoro-onnx/model-files-v1.0",
+        capabilities=["neural_tts", "speech_synthesis"],
+        code_license="Apache-2.0",
+        weight_license="Apache-2.0",
+        commercial_use_allowed=True,
+        license_note="Apache 2.0 expressive natural human speech synthesis with 15+ studio English voices.",
+        min_vram_gb=0.0,
+        recommended_vram_gb=0.0,
+        estimated_disk_gb=0.34,
+        local_subdir="kokoro-v1-onnx",
+        expected_marker_files=["kokoro-v1.0.onnx", "voices-v1.0.bin"],
+    ),
+    ModelEntry(
+        id="qwen25-3b-instruct",
+        name="Qwen 2.5 3B Instruct (AI Producer & Lyricist)",
+        family="Qwen2.5",
+        repo_id="Qwen/Qwen2.5-3B-Instruct",
+        capabilities=["producer_chat", "lyric_generation"],
+        code_license="Apache-2.0",
+        weight_license="Apache-2.0",
+        commercial_use_allowed=True,
+        license_note="Apache 2.0 local LLM powering real songwriting, mixing coaching, and custom lyric generation.",
+        min_vram_gb=6.0,
+        recommended_vram_gb=12.0,
+        estimated_disk_gb=5.8,
+        local_subdir="qwen25-3b-instruct",
+        expected_marker_files=["config.json", "tokenizer.json"],
     ),
     ModelEntry(
         id="acestep-v15-xl-sft",
@@ -76,6 +144,9 @@ MILESTONE_A_CATALOG: List[ModelEntry] = [
         estimated_disk_gb=9.5,
         local_subdir="acestep-v15-xl-sft",
         expected_marker_files=["config.json", "model.safetensors"],
+        alt_marker_sets=[
+            ["model_index.json", "scheduler/scheduler_config.json", "transformer/config.json"],
+        ],
     ),
     ModelEntry(
         id="heartmula-oss-3b",
@@ -203,6 +274,13 @@ def _has_real_downloaded_file(root: Path) -> bool:
     return False
 
 
+def _marker_set_present(root: Path, markers: List[str]) -> bool:
+    return all(
+        (root / marker).is_file() and (root / marker).stat().st_size > 0
+        for marker in markers
+    )
+
+
 class ModelManager:
     """Tracks installed local checkpoints honestly without ever claiming missing models exist."""
 
@@ -228,10 +306,12 @@ class ModelManager:
             if not target_dir.is_dir():
                 return False
             if entry.expected_marker_files:
-                return all(
-                    (target_dir / marker).is_file() and (target_dir / marker).stat().st_size > 0
-                    for marker in entry.expected_marker_files
-                )
+                if _marker_set_present(target_dir, entry.expected_marker_files):
+                    return True
+                for alt in entry.alt_marker_sets:
+                    if alt and _marker_set_present(target_dir, alt):
+                        return True
+                return False
             return _has_real_downloaded_file(target_dir)
         except OSError:
             return False
@@ -240,6 +320,7 @@ class ModelManager:
         out = []
         for entry in self._catalog.values():
             d = asdict(entry)
+            d.pop("alt_marker_sets", None)
             d["installed"] = self.is_installed(entry.id)
             d["local_path"] = str(self.models_dir / entry.local_subdir)
             out.append(d)

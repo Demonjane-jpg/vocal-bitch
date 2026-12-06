@@ -30,6 +30,7 @@ export function toEngineGraphPayload(p: ProjectData) {
       solo: t.solo,
       armed: t.armed,
       monitorInput: t.monitorInput,
+      monitorProcessed: Boolean(t.monitorProcessed),
       isReference: t.isReference,
       inputGainDb: t.inputGainDb,
       sendReverb: t.sendReverb,

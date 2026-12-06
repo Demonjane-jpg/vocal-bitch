@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart2, Clock, Download, History, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { BarChart2, Clock, Download, History, Plus, Sparkles, Trash2, Wand2 } from 'lucide-react';
 import type { LyricSection, SongSectionType } from '../../shared/projectTypes';
 import type { EngineTelemetryPayload } from '../../shared/ipcTypes';
 import type { WidgetProps } from '../workspace/widgetRegistry';
@@ -76,6 +76,11 @@ export const LyricsWidget: React.FC<WidgetProps> = ({ complexity }) => {
   const [telemetry, setTelemetry] = useState<EngineTelemetryPayload>(() => telemetryStore.get());
   const [teleprompter, setTeleprompter] = useState(false);
   const [showDrafts, setShowDrafts] = useState(false);
+  const [showAiWriter, setShowAiWriter] = useState(false);
+  const [aiTopic, setAiTopic] = useState('');
+  const [aiGenre, setAiGenre] = useState('Modern Pop');
+  const [aiMood, setAiMood] = useState('emotional, anthemic');
+  const [aiWriting, setAiWriting] = useState(false);
   const [rhymeInput, setRhymeInput] = useState('');
   const [newSectionType, setNewSectionType] = useState<SongSectionType>('verse');
   const [status, setStatus] = useState<{ text: string; isError: boolean } | null>(null);
@@ -209,24 +214,103 @@ export const LyricsWidget: React.FC<WidgetProps> = ({ complexity }) => {
     setAnalyzing(true);
     setStatus(null);
     try {
-      const res = (await window.vbApi.aiRequest('POST', '/lyrics/analyze', { text })) as {
+      const res = (await window.vbApi.aiRequest('POST', '/lyrics/analyze', { lyrics: text })) as {
         line_count?: number;
         total_syllables?: number;
         total_words?: number;
+        performance_tags?: string[];
         section_tags?: string[];
+        lines?: { syllable_count?: number; text?: string }[];
       };
-      const linesN = res?.line_count ?? 0;
-      const sylN = res?.total_syllables ?? 0;
-      const wordsN = res?.total_words ?? 0;
-      const tags = Array.isArray(res?.section_tags) ? res.section_tags.length : 0;
+      const linesArr = Array.isArray(res?.lines) ? res.lines : [];
+      const linesN = res?.line_count ?? linesArr.length;
+      const sylN =
+        res?.total_syllables ??
+        linesArr.reduce((sum, l) => sum + (Number.isFinite(l.syllable_count) ? l.syllable_count! : 0), 0);
+      const wordsN =
+        res?.total_words ??
+        linesArr.reduce((sum, l) => sum + ((l.text || '').trim() ? (l.text || '').trim().split(/\s+/).length : 0), 0);
+      const tags = Array.isArray(res?.performance_tags)
+        ? res.performance_tags.length
+        : Array.isArray(res?.section_tags)
+        ? res.section_tags.length
+        : 0;
       setStatus({
-        text: `Lyric analysis: ${linesN} lines · ${wordsN} words · ${sylN} syllables · ${tags} tags.`,
+        text: `Lyric analysis: ${linesN} lines · ${wordsN} words · ${sylN} syllables · ${tags} tag(s).`,
         isError: false
       });
     } catch (e) {
       setStatus({ text: e instanceof Error ? e.message : 'AI worker offline for analysis.', isError: true });
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const generateAiLyrics = async () => {
+    if (!window.vbApi || !aiTopic.trim() || aiWriting) return;
+    setAiWriting(true);
+    setStatus({ text: 'Writing custom lyrics with local AI (Qwen 2.5)...', isError: false });
+    try {
+      const existing = lyrics.sections
+        .flatMap((s) => s.lines.map((l) => l.text.trim()))
+        .filter(Boolean)
+        .join('\n');
+      const res = (await window.vbApi.aiRequest('POST', '/lyrics/generate', {
+        topic: aiTopic.trim(),
+        genre: aiGenre,
+        mood: aiMood,
+        tempo_bpm: projSnap.project.tempoBpm || 120,
+        musical_key: projSnap.project.musicalKey || 'A Minor',
+        existing_lyrics: existing
+      })) as { lyrics?: string; engine?: string; note?: string };
+      const raw = (res?.lyrics || '').trim();
+      if (!raw) throw new Error('AI returned empty lyrics.');
+
+      const parsedSections: LyricSection[] = [];
+      let curSec: LyricSection | null = null;
+      const inferType = (title: string): SongSectionType => {
+        const lo = title.toLowerCase();
+        if (lo.includes('pre-chorus') || lo.includes('pre chorus')) return 'pre_chorus';
+        if (lo.includes('post-chorus')) return 'post_chorus';
+        if (lo.includes('chorus') || lo.includes('hook')) return 'chorus';
+        if (lo.includes('bridge')) return 'bridge';
+        if (lo.includes('intro')) return 'intro';
+        if (lo.includes('outro')) return 'outro';
+        if (lo.includes('breakdown')) return 'breakdown';
+        if (lo.includes('verse')) return 'verse';
+        return 'custom';
+      };
+
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const ln = rawLine.trim();
+        if (!ln) continue;
+        const hdr = /^\[([^\]]+)\]$/.exec(ln);
+        if (hdr) {
+          const title = hdr[1].trim();
+          curSec = { id: nextId('sec'), type: inferType(title), title, lines: [] };
+          parsedSections.push(curSec);
+        } else {
+          if (!curSec) {
+            curSec = { id: nextId('sec'), type: 'verse', title: 'Verse 1', lines: [] };
+            parsedSections.push(curSec);
+          }
+          curSec.lines.push({ id: nextId('ln'), text: ln });
+        }
+      }
+      const nonEmpty = parsedSections.filter((s) => s.lines.length > 0);
+      if (nonEmpty.length > 0) {
+        const hasExistingText = lyrics.sections.some((s) => s.lines.some((l) => l.text.trim().length > 0));
+        updateSections(hasExistingText ? [...lyrics.sections, ...nonEmpty] : nonEmpty, true);
+        setShowAiWriter(false);
+        setStatus({
+          text: res.note || `Added ${nonEmpty.length} section(s) via ${res.engine || 'local AI'} (Ctrl+Z to undo).`,
+          isError: false
+        });
+      }
+    } catch (e) {
+      setStatus({ text: e instanceof Error ? e.message : 'AI lyric generation failed.', isError: true });
+    } finally {
+      setAiWriting(false);
     }
   };
 
@@ -251,6 +335,14 @@ export const LyricsWidget: React.FC<WidgetProps> = ({ complexity }) => {
         </select>
         <button className="vb-btn" onClick={addSection}>
           <Plus size={12} /> Section
+        </button>
+
+        <button
+          className={`vb-btn ${showAiWriter ? 'vb-btn-primary' : ''}`}
+          onClick={() => setShowAiWriter((v) => !v)}
+          title="Write original verses, chorus, and bridge locally with Qwen 2.5 AI"
+        >
+          <Wand2 size={12} /> AI Write
         </button>
 
         <button
@@ -297,6 +389,58 @@ export const LyricsWidget: React.FC<WidgetProps> = ({ complexity }) => {
           }}
         >
           {status.text}
+        </div>
+      )}
+
+      {showAiWriter && !teleprompter && (
+        <div
+          style={{
+            padding: 8,
+            borderRadius: 10,
+            background: 'var(--vb-surface-elevated)',
+            border: '1px solid var(--vb-border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 5,
+            fontSize: 11.5
+          }}
+        >
+          <strong>AI Lyricist (Local Qwen 2.5)</strong>
+          <input
+            className="vb-input"
+            placeholder="Song topic / story (e.g. driving alone at 2am after a breakup)..."
+            value={aiTopic}
+            onChange={(e) => setAiTopic(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && aiTopic.trim() && !aiWriting) {
+                e.preventDefault();
+                void generateAiLyrics();
+              }
+            }}
+          />
+          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+            <input
+              className="vb-input"
+              placeholder="Genre"
+              value={aiGenre}
+              onChange={(e) => setAiGenre(e.target.value)}
+              style={{ flex: 1, minWidth: 100 }}
+            />
+            <input
+              className="vb-input"
+              placeholder="Mood"
+              value={aiMood}
+              onChange={(e) => setAiMood(e.target.value)}
+              style={{ flex: 1, minWidth: 110 }}
+            />
+            <button
+              className="vb-btn vb-btn-primary"
+              disabled={aiWriting || !aiTopic.trim()}
+              onClick={() => void generateAiLyrics()}
+            >
+              <Sparkles size={12} /> {aiWriting ? 'Writing...' : 'Generate'}
+            </button>
+          </div>
         </div>
       )}
 

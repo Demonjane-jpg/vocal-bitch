@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Sparkles, Wand2 } from 'lucide-react';
+import { Music, Sparkles, Users, Wand2 } from 'lucide-react';
 import type { EqBandParams, TrackEffectsParams } from '../../shared/projectTypes';
-import { VOCAL_PRESETS } from '../../shared/vocalPresets';
+import { calibrateEffectsForMetrics, VOCAL_PRESETS } from '../../shared/vocalPresets';
 import type { EngineTelemetryPayload } from '../../shared/ipcTypes';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { projectStore } from '../stores/projectStore';
@@ -67,6 +67,8 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
   const [telemetry, setTelemetry] = useState<EngineTelemetryPayload>(() => telemetryStore.get());
   const [denoiseStatus, setDenoiseStatus] = useState<{ text: string; isError: boolean } | null>(null);
   const [denoiseBusy, setDenoiseBusy] = useState(false);
+  const [enhanceStrength, setEnhanceStrength] = useState(0.75);
+  const [muteOriginalOnRender, setMuteOriginalOnRender] = useState(true);
   const [canvasWidth, setCanvasWidth] = useState(420);
   const eqCanvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -156,9 +158,36 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
   };
   const beginSliderEdit = () => projectStore.pushUndoCheckpoint();
 
-  const applyPreset = (presetId: string) => {
+  const applyPreset = async (presetId: string) => {
     const p = VOCAL_PRESETS.find((v) => v.id === presetId);
-    if (p) updateFx(JSON.parse(JSON.stringify(p.effects)) as TrackEffectsParams, true);
+    if (!p) return;
+    const clip = track.clips.find((c) => c.id === projSnap.selectedClipId) ?? track.clips[0];
+    if (window.vbApi && clip) {
+      try {
+        const m = (await window.vbApi.engineCall('audio.analyzeClipMetrics', {
+          sourceId: clip.sourceId,
+          startSample: 0,
+          endSample: -1
+        })) as { activeRmsDb?: number; rmsDb?: number; noiseFloorDb?: number } | null;
+        if (m && (typeof m.activeRmsDb === 'number' || typeof m.rmsDb === 'number')) {
+          const calibrated = calibrateEffectsForMetrics(p.effects, {
+            activeRmsDb: m.activeRmsDb,
+            rmsDb: m.rmsDb,
+            noiseFloorDb: m.noiseFloorDb,
+            clipGainDb: clip.gainDb
+          });
+          updateFx(calibrated, true);
+          setDenoiseStatus({
+            text: `Applied '${p.name}' (thresholds auto-calibrated to clip level: gate ${calibrated.gate.thresholdDb} dB, comp ${calibrated.compressor.thresholdDb} dB).`,
+            isError: false
+          });
+          return;
+        }
+      } catch {
+        // Fallback to uncalibrated preset defaults
+      }
+    }
+    updateFx(JSON.parse(JSON.stringify(p.effects)) as TrackEffectsParams, true);
   };
 
   const runNonDestructiveDenoise = async () => {
@@ -175,20 +204,21 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
     }
 
     setDenoiseBusy(true);
-    setDenoiseStatus(null);
+    setDenoiseStatus({ text: 'Auto-profiling quietest room-tone frames (MMSE-LSA denoise)...', isError: false });
     try {
       const target = window.vbApi.prepareDerivedAudioPath
-        ? await window.vbApi.prepareDerivedAudioPath(projSnap.projectDir, 'renders', `${track.name}_denoised`)
+        ? await window.vbApi.prepareDerivedAudioPath(projSnap.projectDir, 'renders', `${track.name}_denoised`, 'wav')
         : await window.vbApi.prepareRecordingPath(projSnap.projectDir, `${track.name}_denoised`);
 
       const origSr = asset.originalSampleRate || asset.sampleRate || sr;
       const res = (await window.vbApi.engineCall('audio.denoiseWav', {
         inputPath: asset.absolutePath,
         outputPath: target.filePath,
+        autoProfile: true,
         noiseStartSample: 0,
-        noiseEndSample: Math.max(0, Math.round(origSr * 0.5)),
-        strength: 0.72,
-        floorDb: -28
+        noiseEndSample: 0,
+        strength: Math.max(0.15, Math.min(0.92, enhanceStrength * 0.85)),
+        floorDb: -24
       })) as { outputPath: string; frameCount: number; snrImprovementDb?: number };
 
       const loaded = (await window.vbApi.engineCall('audio.loadSource', {
@@ -197,6 +227,9 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
       })) as { frameCount?: number; originalSampleRate?: number };
 
       const frameCount = Number.isFinite(loaded?.frameCount) ? loaded.frameCount! : res.frameCount;
+      if (muteOriginalOnRender) {
+        projectStore.updateClip(track.id, clip.id, { muted: true }, true);
+      }
       projectStore.addAssetAndClip(
         track.id,
         {
@@ -210,16 +243,121 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
           isOriginalRecording: false,
           createdAt: new Date().toISOString()
         },
-        clip.timelineStartSamples
+        clip.timelineStartSamples,
+        `${clip.name} (Cleaned)`,
+        { gainDb: clip.gainDb }
       );
       const snr = Number.isFinite(res.snrImprovementDb) ? res.snrImprovementDb!.toFixed(1) : '0.0';
       setDenoiseStatus({
-        text: `Created cleaned clip in audio/renders (original untouched) · Est. SNR gain +${snr} dB`,
+        text: `Cleaned clip saved to audio/renders (original ${muteOriginalOnRender ? 'muted & ' : ''}untouched) · Est. SNR +${snr} dB`,
         isError: false
       });
     } catch (e) {
       setDenoiseStatus({
         text: e instanceof Error ? e.message : 'Denoise failed.',
+        isError: true
+      });
+    } finally {
+      setDenoiseBusy(false);
+    }
+  };
+
+  const runVocalEnhance = async (kind: 'ai_48k' | 'cpp_studio') => {
+    if (!window.vbApi || denoiseBusy) return;
+    const clip = track.clips.find((c) => c.id === projSnap.selectedClipId) ?? track.clips[0];
+    if (!clip) {
+      setDenoiseStatus({ text: 'Select or record a vocal clip on this track first.', isError: true });
+      return;
+    }
+    const asset = projSnap.project.assets[clip.sourceId];
+    if (!asset?.absolutePath) {
+      setDenoiseStatus({ text: 'Audio asset file path is missing.', isError: true });
+      return;
+    }
+
+    setDenoiseBusy(true);
+    setDenoiseStatus({
+      text:
+        kind === 'ai_48k'
+          ? 'Running neural LavaSR + UL-UNAS 48 kHz vocal restoration & leveling...'
+          : 'Running adaptive C++ vocal polish (auto-level, de-mud, air exciter, comp)...',
+      isError: false
+    });
+    try {
+      const suffix = kind === 'ai_48k' ? 'ai_restored_48k' : 'studio_polished';
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(projSnap.projectDir, 'renders', `${track.name}_${suffix}`, 'wav')
+        : await window.vbApi.prepareRecordingPath(projSnap.projectDir, `${track.name}_${suffix}`);
+
+      let outPath = target.filePath;
+      let clipTag = kind === 'ai_48k' ? 'AI Restored 48k' : 'Studio Polish';
+      let summaryText = '';
+
+      if (kind === 'ai_48k') {
+        const aiRes = (await window.vbApi.aiRequest('POST', '/audio/enhance-vocal', {
+          input_wav_path: asset.absolutePath,
+          output_path: target.filePath,
+          mode: 'auto',
+          strength: enhanceStrength,
+          denoise: true
+        })) as { accepted?: boolean; output_path?: string; backend?: string; note?: string; message?: string };
+        if (!aiRes?.accepted || !aiRes.output_path) {
+          throw new Error(aiRes?.message || 'AI vocal enhancer unavailable.');
+        }
+        outPath = aiRes.output_path;
+        if (!aiRes.backend?.includes('lavasr')) clipTag = 'DSP Restored 48k';
+        summaryText = aiRes.note || `Enhanced via ${aiRes.backend ?? 'ai-worker'}.`;
+      } else {
+        const cppRes = (await window.vbApi.engineCall('audio.enhanceVocal', {
+          inputPath: asset.absolutePath,
+          outputPath: target.filePath,
+          strength: enhanceStrength,
+          cleanStrength: Math.min(0.75, enhanceStrength * 0.72),
+          autoLevel: true,
+          restoreAir: true,
+          deMud: true,
+          compress: true
+        })) as {
+          outputPath: string;
+          inputPeakDb?: number;
+          outputPeakDb?: number;
+          detectedBandwidthHz?: number;
+          outputBandwidthHz?: number;
+          appliedMudCutDb?: number;
+        };
+        outPath = cppRes.outputPath || target.filePath;
+        summaryText = `Studio Polish: peak ${(cppRes.inputPeakDb ?? -24).toFixed(1)} -> ${(cppRes.outputPeakDb ?? -2).toFixed(1)} dBFS · mud ${(cppRes.appliedMudCutDb ?? 0).toFixed(1)} dB · bw ${Math.round(cppRes.detectedBandwidthHz ?? 0)} -> ${Math.round(cppRes.outputBandwidthHz ?? 0)} Hz`;
+      }
+
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
+        sourceId: target.sourceId,
+        filePath: outPath
+      })) as { frameCount?: number; originalSampleRate?: number };
+
+      if (muteOriginalOnRender) {
+        projectStore.updateClip(track.id, clip.id, { muted: true }, true);
+      }
+      projectStore.addAssetAndClip(
+        track.id,
+        {
+          sourceId: target.sourceId,
+          name: `${clip.name} (${clipTag})`,
+          relativePath: target.relativePath,
+          absolutePath: outPath,
+          sampleRate: sr,
+          originalSampleRate: loaded?.originalSampleRate || 48000,
+          frameCount: Math.max(1, Math.round(loaded?.frameCount || asset.frameCount)),
+          isOriginalRecording: false,
+          createdAt: new Date().toISOString()
+        },
+        clip.timelineStartSamples,
+        `${clip.name} (${clipTag})`,
+        { gainDb: 0 } // Already leveled to -18 dBFS active RMS!
+      );
+      setDenoiseStatus({ text: `${summaryText} (original untouched).`, isError: false });
+    } catch (e) {
+      setDenoiseStatus({
+        text: e instanceof Error ? e.message : 'Vocal enhancement failed.',
         isError: true
       });
     } finally {
@@ -238,6 +376,81 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+      {/* 1-Click AI & Studio Vocal Enhancement Strip */}
+      <div
+        className="vb-subcard"
+        style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: 8 }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
+            <Sparkles size={13} style={{ color: 'var(--vb-accent-primary)' }} /> AI Vocal Enhancement
+          </strong>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, color: 'var(--vb-text-secondary)' }}>
+            <input
+              type="checkbox"
+              checked={muteOriginalOnRender}
+              onChange={(e) => setMuteOriginalOnRender(e.target.checked)}
+            />
+            Mute original clip
+          </label>
+        </div>
+        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+          <button
+            className="vb-btn"
+            disabled={denoiseBusy}
+            onClick={() => void runNonDestructiveDenoise()}
+            title="Auto-captures quietest room-tone frames and runs MMSE-LSA denoise (zero voice chopping)"
+          >
+            <Sparkles size={12} /> {denoiseBusy ? 'Working...' : 'Clean Up'}
+          </button>
+          <button
+            className="vb-btn vb-btn-primary"
+            disabled={denoiseBusy}
+            onClick={() => void runVocalEnhance('ai_48k')}
+            title="Neural LavaSR + UL-UNAS denoiser & 48 kHz bandwidth extension — rescues muffled headset mics!"
+          >
+            <Wand2 size={12} /> AI Restore 48k
+          </button>
+          <button
+            className="vb-btn"
+            disabled={denoiseBusy}
+            onClick={() => void runVocalEnhance('cpp_studio')}
+            title="Instant offline C++ adaptive auto-level, de-mud EQ, harmonic air exciter, comp & limiter"
+          >
+            <Wand2 size={12} /> Studio Polish
+          </button>
+          <button
+            className="vb-btn"
+            onClick={() => workspaceStore.openOrFocusWidget('pitch_editor')}
+            title="Open natural Pitch & Vibrato Editor"
+          >
+            <Music size={12} /> Auto-Tune
+          </button>
+          <button
+            className="vb-btn"
+            onClick={() => workspaceStore.openOrFocusWidget('harmony_doubler')}
+            title="Open Harmony & Stereo Doubler"
+          >
+            <Users size={12} /> Harmonize
+          </button>
+        </div>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--vb-text-secondary)' }}>
+          <span>Strength</span>
+          <input
+            type="range"
+            min={0.15}
+            max={1}
+            step={0.05}
+            value={enhanceStrength}
+            onChange={(e) => setEnhanceStrength(Number(e.target.value))}
+            style={{ flex: 1 }}
+          />
+          <span style={{ fontVariantNumeric: 'tabular-nums', minWidth: 32, textAlign: 'right' }}>
+            {Math.round(enhanceStrength * 100)}%
+          </span>
+        </label>
+      </div>
+
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
         <strong style={{ color: track.color }}>{track.name}</strong>
         <select
@@ -245,7 +458,7 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
           className="vb-select"
           value=""
           onChange={(e) => {
-            if (e.target.value) applyPreset(e.target.value);
+            if (e.target.value) void applyPreset(e.target.value);
           }}
           style={{ flex: '1 1 130px', minWidth: 120 }}
         >
@@ -264,15 +477,6 @@ export const EffectsRackWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
           onClick={() => updateFx({ ...fx, bypassAll: !fx.bypassAll }, true)}
         >
           {fx.bypassAll ? 'Bypassed' : 'Active'}
-        </button>
-
-        <button
-          className="vb-btn"
-          disabled={denoiseBusy}
-          onClick={() => void runNonDestructiveDenoise()}
-          title="Runs STFT spectral noise reduction into a new clip without altering original audio"
-        >
-          <Sparkles size={13} /> {denoiseBusy ? 'Cleaning...' : 'Denoise Clip'}
         </button>
       </div>
 

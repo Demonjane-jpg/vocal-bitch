@@ -104,7 +104,7 @@ export class AiWorkerSupervisor {
             settled = true;
             reject(new Error('vb-ai-worker startup timeout'));
           }
-        }, 15000);
+        }, 30000);
 
         child.stdout?.on('data', (chunk: Buffer) => {
           if (settled) return; // Drain stdout after ready without unbounded buffering
@@ -236,7 +236,7 @@ export class AiWorkerSupervisor {
 
     const activePort = this.port;
     const activeToken = this.token;
-    const effectiveTimeout = timeoutMs ?? (method === 'POST' ? 120000 : 20000);
+    const effectiveTimeout = timeoutMs ?? (method === 'POST' ? 300000 : 25000);
     const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : undefined;
 
     return new Promise((resolve, reject) => {

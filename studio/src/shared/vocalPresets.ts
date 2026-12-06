@@ -22,7 +22,7 @@ function makePreset(
 
 export const VOCAL_PRESETS: VocalPreset[] = [
   makePreset('clean_studio', 'Clean Studio Vocal', 'Character', 'Balanced HPF, gentle de-ess, transparent 3:1 compression.', (fx) => {
-    fx.gate = { enabled: true, thresholdDb: -50, attackMs: 2, holdMs: 50, releaseMs: 120, rangeDb: -32 };
+    fx.gate = { enabled: true, thresholdDb: -58, attackMs: 3, holdMs: 85, releaseMs: 160, rangeDb: -18 };
     fx.eq = {
       enabled: true,
       hpf: { enabled: true, freqHz: 85, gainDb: 0, q: 0.707 },
@@ -36,7 +36,7 @@ export const VOCAL_PRESETS: VocalPreset[] = [
     fx.reverb = { enabled: true, roomSize: 0.42, damping: 0.55, preDelayMs: 24, lowCutHz: 220, width: 0.85, wetDryMix: 0.14 };
   }),
   makePreset('pop_radio', 'Pop (Radio-Ready)', 'Genre', 'Forward presence, crisp air shelf, controlled sibilance, tight plate.', (fx) => {
-    fx.gate = { enabled: true, thresholdDb: -48, attackMs: 1.5, holdMs: 40, releaseMs: 100, rangeDb: -36 };
+    fx.gate = { enabled: true, thresholdDb: -56, attackMs: 2.5, holdMs: 75, releaseMs: 145, rangeDb: -20 };
     fx.eq = {
       enabled: true,
       hpf: { enabled: true, freqHz: 100, gainDb: 0, q: 0.707 },
@@ -108,7 +108,7 @@ export const VOCAL_PRESETS: VocalPreset[] = [
     fx.reverb = { enabled: true, roomSize: 0.86, damping: 0.58, preDelayMs: 36, lowCutHz: 180, width: 1.0, wetDryMix: 0.34 };
   }),
   makePreset('rock', 'Rock', 'Genre', 'Aggressive mid punch, parallel grit, energetic slapback.', (fx) => {
-    fx.gate = { enabled: true, thresholdDb: -45, attackMs: 1.5, holdMs: 45, releaseMs: 90, rangeDb: -36 };
+    fx.gate = { enabled: true, thresholdDb: -54, attackMs: 2.5, holdMs: 70, releaseMs: 130, rangeDb: -22 };
     fx.eq = {
       enabled: true,
       hpf: { enabled: true, freqHz: 105, gainDb: 0, q: 0.707 },
@@ -123,7 +123,7 @@ export const VOCAL_PRESETS: VocalPreset[] = [
     fx.delay = { enabled: true, delayMsL: 95, delayMsR: 115, pingPong: false, feedback: 0.14, lowCutHz: 300, highCutHz: 4500, wetDryMix: 0.18 };
   }),
   makePreset('metal', 'Metal (Clean & Harsh)', 'Genre', 'Fast gate, high-ratio control for screams & belts, focused upper-mids.', (fx) => {
-    fx.gate = { enabled: true, thresholdDb: -42, attackMs: 1.0, holdMs: 35, releaseMs: 70, rangeDb: -42 };
+    fx.gate = { enabled: true, thresholdDb: -52, attackMs: 2.0, holdMs: 65, releaseMs: 120, rangeDb: -24 };
     fx.eq = {
       enabled: true,
       hpf: { enabled: true, freqHz: 115, gainDb: 0, q: 0.707 },
@@ -152,7 +152,7 @@ export const VOCAL_PRESETS: VocalPreset[] = [
     fx.reverb = { enabled: true, roomSize: 0.6, damping: 0.42, preDelayMs: 26, lowCutHz: 220, width: 0.92, wetDryMix: 0.22 };
   }),
   makePreset('hip_hop_rap', 'Hip-Hop / Rap', 'Genre', 'Ultra-punchy upfront transient clarity, dry studio tightness.', (fx) => {
-    fx.gate = { enabled: true, thresholdDb: -46, attackMs: 1.0, holdMs: 30, releaseMs: 75, rangeDb: -40 };
+    fx.gate = { enabled: true, thresholdDb: -56, attackMs: 2.0, holdMs: 60, releaseMs: 120, rangeDb: -22 };
     fx.eq = {
       enabled: true,
       hpf: { enabled: true, freqHz: 100, gainDb: 0, q: 0.707 },
@@ -231,7 +231,7 @@ export const VOCAL_PRESETS: VocalPreset[] = [
     fx.reverb = { enabled: true, roomSize: 0.85, damping: 0.45, preDelayMs: 38, lowCutHz: 170, width: 1.0, wetDryMix: 0.36 };
   }),
   makePreset('intimate', 'Intimate Vocal', 'Character', 'Close-mic warmth, whisper-friendly gate, silky presence.', (fx) => {
-    fx.gate = { enabled: true, thresholdDb: -56, attackMs: 4, holdMs: 80, releaseMs: 180, rangeDb: -22 };
+    fx.gate = { enabled: true, thresholdDb: -62, attackMs: 4, holdMs: 100, releaseMs: 200, rangeDb: -16 };
     fx.eq = {
       enabled: true,
       hpf: { enabled: true, freqHz: 75, gainDb: 0, q: 0.707 },
@@ -272,3 +272,37 @@ export const VOCAL_PRESETS: VocalPreset[] = [
     fx.reverb = { enabled: true, roomSize: 0.78, damping: 0.4, preDelayMs: 32, lowCutHz: 220, width: 1.0, wetDryMix: 0.32 };
   })
 ];
+
+/**
+ * Calibrates gate, compressor, and de-esser thresholds to a clip's measured loudness
+ * so presets NEVER chop quiet headset recordings or miss compression completely.
+ */
+export function calibrateEffectsForMetrics(
+  base: TrackEffectsParams,
+  metrics: { activeRmsDb?: number; rmsDb?: number; noiseFloorDb?: number; clipGainDb?: number }
+): TrackEffectsParams {
+  const fx = JSON.parse(JSON.stringify(base)) as TrackEffectsParams;
+  const gainShift = Number.isFinite(metrics.clipGainDb) ? metrics.clipGainDb! : 0;
+  const rawActive =
+    typeof metrics.activeRmsDb === 'number' && Number.isFinite(metrics.activeRmsDb)
+      ? metrics.activeRmsDb
+      : typeof metrics.rmsDb === 'number' && Number.isFinite(metrics.rmsDb)
+      ? metrics.rmsDb
+      : -18;
+  const effActive = rawActive + gainShift;
+  // Standard preset reference is ~ -18 dBFS active RMS. Shift thresholds smoothly if vocal deviates.
+  if (effActive > -75 && effActive < -2) {
+    const delta = Math.max(-24, Math.min(10, effActive - -18));
+    fx.compressor.thresholdDb = Math.round(Math.max(-40, Math.min(-4, fx.compressor.thresholdDb + delta)));
+    fx.deEsser.thresholdDb = Math.round(Math.max(-40, Math.min(-6, fx.deEsser.thresholdDb + delta)));
+    if (typeof metrics.noiseFloorDb === 'number' && Number.isFinite(metrics.noiseFloorDb)) {
+      const effNoise = metrics.noiseFloorDb + gainShift;
+      // Keep gate safely at least 8 dB BELOW active voice so words never chop!
+      const safeGate = Math.min(effActive - 8, effNoise + 5);
+      fx.gate.thresholdDb = Math.round(Math.max(-72, Math.min(-24, safeGate)));
+    } else {
+      fx.gate.thresholdDb = Math.round(Math.max(-72, Math.min(-24, fx.gate.thresholdDb + delta)));
+    }
+  }
+  return fx;
+}

@@ -42,7 +42,9 @@ void sortTrackAutomation(std::vector<TrackState>& tracks) {
 
 AudioEngine::AudioEngine() {
     rtRecordScratch_.resize(TimelineRenderer::kMaxBlockFrames * 2, 0.0f);
+    rtMonitorScratch_.resize(TimelineRenderer::kMaxBlockFrames * 2, 0.0f);
     rtStereoScratch_.resize(TimelineRenderer::kMaxBlockFrames * 2, 0.0f);
+    rtMonitorChain_.prepare(projectSampleRate_);
     {
         std::lock_guard<std::mutex> lock(controlMutex_);
         publishSnapshot(buildSnapshotLocked());
@@ -70,6 +72,8 @@ AudioEngine::AudioEngine() {
             // Re-prepare renderer off RT thread to match hardware native rate
             deviceManager_.stopAndClose();
             rtRenderer_.prepare(actualSr);
+            rtMonitorChain_.prepare(actualSr);
+            rtMonitorSnapVersion_ = 0;
             {
                 std::lock_guard<std::mutex> lock(controlMutex_);
                 projectSampleRate_ = actualSr;
@@ -137,6 +141,8 @@ bool AudioEngine::configureDevice(const AudioDeviceConfig& config, std::string& 
     deviceManager_.stopAndClose();
     if (desiredSr != rtRenderer_.preparedSampleRate()) {
         rtRenderer_.prepare(desiredSr);
+        rtMonitorChain_.prepare(desiredSr);
+        rtMonitorSnapVersion_ = 0;
     }
 
     const bool ok = deviceManager_.openAndStart(
@@ -157,6 +163,8 @@ bool AudioEngine::configureDevice(const AudioDeviceConfig& config, std::string& 
     if (actualSr != rtRenderer_.preparedSampleRate()) {
         deviceManager_.stopAndClose();
         rtRenderer_.prepare(actualSr);
+        rtMonitorChain_.prepare(actualSr);
+        rtMonitorSnapVersion_ = 0;
         AudioDeviceConfig reopenCfg = config;
         reopenCfg.sampleRate = actualSr;
         if (!deviceManager_.openAndStart(
@@ -287,7 +295,8 @@ DenoiseResult AudioEngine::denoiseWavFile(
     int64_t noiseEndSample,
     float strength,
     float floorDb,
-    std::string& errorOut
+    std::string& errorOut,
+    bool autoProfile
 ) {
     DenoiseResult empty;
     const WavLoadResult loaded = readWavFile(inputPath, 0);
@@ -295,19 +304,44 @@ DenoiseResult AudioEngine::denoiseWavFile(
         errorOut = loaded.errorMessage;
         return empty;
     }
-    int64_t nStart = std::max<int64_t>(0, noiseStartSample);
-    int64_t nEnd = noiseEndSample;
-    if (nEnd <= nStart) {
-        nStart = 0;
-        nEnd = std::min<int64_t>(static_cast<int64_t>(loaded.buffer.frameCount), loaded.buffer.sampleRate / 2);
-    }
-    const NoiseProfile prof = SpectralNoiseReducer::captureNoiseProfile(loaded.buffer, nStart, nEnd, 1024);
+    const int64_t nStart = std::max<int64_t>(0, noiseStartSample);
+    const int64_t nEnd = noiseEndSample;
+    // Automatically find quietest room-tone frames when no explicit noise window is supplied
+    // (avoids capturing the singer's voice at sample 0 as noise!).
+    const NoiseProfile prof = (autoProfile || nEnd <= nStart)
+        ? SpectralNoiseReducer::autoCaptureNoiseProfile(loaded.buffer, 2048)
+        : SpectralNoiseReducer::captureNoiseProfile(loaded.buffer, nStart, nEnd, 2048);
     DenoiseResult res = SpectralNoiseReducer::reduceNoise(loaded.buffer, prof, strength, floorDb, true);
     if (!res.ok) {
         errorOut = "Spectral noise reduction failed.";
         return res;
     }
     const WavWriteResult wr = writeWavFile(outputPath, res.cleanedBuffer, BitDepth::Int24, false);
+    if (!wr.ok) {
+        res.ok = false;
+        errorOut = wr.errorMessage;
+    }
+    return res;
+}
+
+VocalEnhanceResult AudioEngine::enhanceVocalWavFile(
+    const std::string& inputPath,
+    const std::string& outputPath,
+    const VocalEnhanceConfig& cfg,
+    std::string& errorOut
+) {
+    VocalEnhanceResult empty;
+    const WavLoadResult loaded = readWavFile(inputPath, 0);
+    if (!loaded.ok) {
+        errorOut = loaded.errorMessage;
+        return empty;
+    }
+    VocalEnhanceResult res = VocalEnhancer::enhance(loaded.buffer, cfg);
+    if (!res.ok) {
+        errorOut = "Vocal enhancement failed.";
+        return res;
+    }
+    const WavWriteResult wr = writeWavFile(outputPath, res.enhancedBuffer, BitDepth::Int24, false);
     if (!wr.ok) {
         res.ok = false;
         errorOut = wr.errorMessage;
@@ -930,6 +964,8 @@ void AudioEngine::audioCallback(
     bool foundTargetGain = false;
     bool foundAnyArmedGain = false;
     bool anyMonitor = false;
+    bool monitorProcessed = false;
+    const TrackState* monFxTrack = nullptr;
     if (snap) {
         for (const auto& t : snap->tracks) {
             if (t.isReference) continue;
@@ -945,7 +981,21 @@ void AudioEngine::audioCallback(
                 if (t.monitorInput) {
                     anyMonitor = true;
                     armedMonitorGain = std::max(armedMonitorGain, dbToLinear(t.volumeDb));
+                    if (t.monitorProcessed && !monFxTrack) {
+                        monitorProcessed = true;
+                        monFxTrack = &t;
+                    }
                 }
+            }
+        }
+        if (monitorProcessed && monFxTrack) {
+            if (rtMonitorSnapVersion_ != snap->version || rtMonitorTrackId_ != monFxTrack->id) {
+                if (rtMonitorTrackId_ != monFxTrack->id) {
+                    rtMonitorChain_.reset();
+                }
+                rtMonitorChain_.setParams(monFxTrack->effects);
+                rtMonitorSnapVersion_ = snap->version;
+                rtMonitorTrackId_ = monFxTrack->id;
             }
         }
     }
@@ -1080,16 +1130,28 @@ void AudioEngine::audioCallback(
             }
         }
 
-        // 3. Mix dry software monitoring and scatter cleanly to 1-ch, 2-ch, or multi-ch outputs
+        // 3. Mix dry or processed software monitoring (saved WAV in audio/originals/ stays 100% pure dry!)
         if (outputInterleaved && outputChannels > 0) {
             const bool mixMon = anyMonitor && inputInterleaved && inputChannels > 0;
+            const float* monSrc = rtRecordScratch_.data();
+            if (mixMon && monitorProcessed) {
+                std::memcpy(rtMonitorScratch_.data(), rtRecordScratch_.data(), nFrames * 2 * sizeof(float));
+                float monGr = 0.0f;
+                rtMonitorChain_.processBlock(rtMonitorScratch_.data(), nFrames, monGr);
+                monSrc = rtMonitorScratch_.data();
+            }
             float* outPtr = outputInterleaved + done * outputChannels;
             for (size_t i = 0; i < nFrames; ++i) {
                 float outL = rtStereoScratch_[i * 2 + 0];
                 float outR = rtStereoScratch_[i * 2 + 1];
                 if (mixMon) {
-                    outL = sanitizeSample(outL + rtRecordScratch_[i * 2 + 0] * monGain);
-                    outR = sanitizeSample(outR + rtRecordScratch_[i * 2 + 1] * monGain);
+                    float mL = monSrc[i * 2 + 0] * monGain;
+                    float mR = monSrc[i * 2 + 1] * monGain;
+                    // Gentle ear-protection soft clip on headphone monitor above -1 dBFS (0.891)
+                    if (std::abs(mL) > 0.89f) mL = std::copysign(0.89f + 0.09f * std::tanh((std::abs(mL) - 0.89f) / 0.09f), mL);
+                    if (std::abs(mR) > 0.89f) mR = std::copysign(0.89f + 0.09f * std::tanh((std::abs(mR) - 0.89f) / 0.09f), mR);
+                    outL = sanitizeSample(outL + mL);
+                    outR = sanitizeSample(outR + mR);
                     stats.masterPeakL = std::max(stats.masterPeakL, std::abs(outL));
                     stats.masterPeakR = std::max(stats.masterPeakR, std::abs(outR));
                     if (std::abs(outL) > 1.0f || std::abs(outR) > 1.0f) stats.masterClipping = true;

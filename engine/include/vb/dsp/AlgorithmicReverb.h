@@ -19,13 +19,15 @@ struct AlgorithmicReverbParams {
 };
 
 /**
- * Pre-allocated stereo Schroeder/Freeverb-style studio/plate reverb.
- * Zero heap allocations inside processBlock().
+ * Pre-allocated modulated stereo studio plate/room reverb with early reflections,
+ * subtle per-comb sinusoidal LFO chorus (eliminating metallic Schroeder ringing),
+ * and high-frequency tail damping. Zero heap allocations inside processBlock().
  */
 class AlgorithmicReverb {
 public:
     static constexpr size_t kNumCombs = 8;
     static constexpr size_t kNumAllpass = 4;
+    static constexpr size_t kNumEarlyTaps = 6;
 
     void prepare(uint32_t sampleRate);
     void reset() noexcept;
@@ -36,7 +38,11 @@ private:
     struct Comb {
         std::vector<float> buf;
         size_t idx = 0;
+        size_t baseDelay = 0;
         float filterStore = 0.0f;
+        float lfoPhase = 0.0f;
+        float lfoInc = 0.0f;
+        float modDepthSamples = 0.0f;
     };
     struct Allpass {
         std::vector<float> buf;
@@ -49,11 +55,18 @@ private:
     std::vector<float> preDelayR_;
     size_t preDelayIdx_ = 0;
 
+    std::vector<float> erBufL_;
+    std::vector<float> erBufR_;
+    size_t erIdx_ = 0;
+    std::array<size_t, kNumEarlyTaps> erTapsL_{};
+    std::array<size_t, kNumEarlyTaps> erTapsR_{};
+
     std::array<Comb, kNumCombs> combsL_;
     std::array<Comb, kNumCombs> combsR_;
     std::array<Allpass, kNumAllpass> allpassL_;
     std::array<Allpass, kNumAllpass> allpassR_;
     BiquadFilter inputLowCut_;
+    BiquadFilter tailHighCut_;
 };
 
 } // namespace vb

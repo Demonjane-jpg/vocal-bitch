@@ -2,6 +2,7 @@
 
 #include "vb/core/Types.h"
 #include "vb/dsp/AlgorithmicReverb.h"
+#include "vb/dsp/BiquadFilter.h"
 #include "vb/dsp/Compressor.h"
 #include "vb/dsp/DeEsser.h"
 #include "vb/dsp/NoiseGate.h"
@@ -9,6 +10,7 @@
 #include "vb/dsp/Saturation.h"
 #include "vb/dsp/SpectralNoiseReducer.h"
 #include "vb/dsp/StereoDelay.h"
+#include "vb/dsp/VocalEnhancer.h"
 
 #include <cmath>
 #include <random>
@@ -212,4 +214,79 @@ TEST_CASE("SpectralNoiseReducer improves SNR of noisy vocal signal", "[dsp_fx]")
     const auto metrics = vb::SpectralNoiseReducer::analyzeMetrics(res.cleanedBuffer, kRate, kFrames);
     REQUIRE(metrics.rmsDb > -14.0f);
     REQUIRE(metrics.clippingSamples == 0);
+}
+
+TEST_CASE("SpectralNoiseReducer autoCaptureNoiseProfile finds room noise without eating initial vocal", "[dsp_fx]") {
+    constexpr uint32_t kRate = 48000;
+    constexpr size_t kFrames = 48000 * 2; // First 1s VOICE + noise, second 1s noise only (opposite of blind 0..0.5s!)
+    vb::AudioBuffer buf;
+    buf.sampleRate = kRate;
+    buf.channels = 2;
+    buf.frameCount = kFrames;
+    buf.samples.resize(kFrames * 2);
+
+    std::mt19937 rng(123);
+    std::normal_distribution<float> noise(0.0f, 0.025f);
+    for (size_t i = 0; i < kFrames; ++i) {
+        const float n = noise(rng);
+        const float voice = (i < kRate)
+            ? 0.35f * std::sin(2.0f * vb::kPi * 320.0f * static_cast<float>(i) / static_cast<float>(kRate))
+            : 0.0f;
+        buf.samples[i * 2 + 0] = n + voice;
+        buf.samples[i * 2 + 1] = n + voice;
+    }
+
+    const auto autoProf = vb::SpectralNoiseReducer::autoCaptureNoiseProfile(buf, 2048);
+    const auto res = vb::SpectralNoiseReducer::reduceNoise(buf, autoProf, 0.8f, -28.0f, true);
+    REQUIRE(res.ok);
+    REQUIRE(res.estimatedSnrImprovementDb >= 4.0f);
+    // Voice in the first 1s MUST be preserved (NOT hollowed out!)
+    const auto voiceMetrics = vb::SpectralNoiseReducer::analyzeMetrics(res.cleanedBuffer, 4096, kRate - 4096);
+    REQUIRE(voiceMetrics.rmsDb > -15.0f);
+}
+
+TEST_CASE("VocalEnhancer rescues quiet muddy band-limited headset vocal without clipping", "[dsp_fx]") {
+    constexpr uint32_t kRate = 48000;
+    constexpr size_t kFrames = 48000 * 2;
+    vb::AudioBuffer buf;
+    buf.sampleRate = kRate;
+    buf.channels = 2;
+    buf.frameCount = kFrames;
+    buf.samples.resize(kFrames * 2);
+
+    // Simulate quiet (-38 dBFS), boomy (180 Hz dominant), 16 kHz brickwall-band-limited headset recording
+    std::mt19937 rng(99);
+    std::normal_distribution<float> noise(0.0f, 0.0012f);
+    vb::BiquadFilter lp1, lp2, lp3, lp4;
+    for (auto* f : { &lp1, &lp2, &lp3, &lp4 }) {
+        f->prepare(kRate);
+        f->configure(vb::BiquadType::LowPass, 5500.0, 0.0, 0.707);
+    }
+    for (size_t i = 0; i < kFrames; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kRate);
+        const float env = (t > 0.3f && t < 1.7f) ? 1.0f : 0.0f;
+        const float mud = 0.020f * std::sin(2.0f * vb::kPi * 180.0f * t);
+        const float body = 0.006f * std::sin(2.0f * vb::kPi * 620.0f * t);
+        const float upper = 0.003f * std::sin(2.0f * vb::kPi * 3100.0f * t)
+                          + 0.002f * std::sin(2.0f * vb::kPi * 4400.0f * t);
+        float n = noise(rng);
+        n = lp4.processMono(lp3.processMono(lp2.processMono(lp1.processMono(n))));
+        const float s = env * (mud + body + upper) + n;
+        buf.samples[i * 2 + 0] = s;
+        buf.samples[i * 2 + 1] = s;
+    }
+
+    vb::VocalEnhanceConfig cfg;
+    cfg.strength = 0.78f;
+    cfg.cleanStrength = 0.55f;
+    const auto out = vb::VocalEnhancer::enhance(buf, cfg);
+    REQUIRE(out.ok);
+    REQUIRE(out.inputMudRatio > 0.65f);
+    REQUIRE(out.detectedBandwidthHz < 8500.0f);
+    REQUIRE(out.outputActiveRmsDb > out.inputActiveRmsDb + 12.0f);
+    REQUIRE(out.outputMudRatio < out.inputMudRatio);
+    REQUIRE(out.outputAirRatio > out.inputAirRatio);
+    REQUIRE(out.outputPeakDb <= -1.2f);
+    const auto postM = vb::SpectralNoiseReducer::analyzeMetrics(out.enhancedBuffer);
+    REQUIRE(postM.clippingSamples == 0);
 }

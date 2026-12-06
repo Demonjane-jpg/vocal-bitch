@@ -509,8 +509,203 @@ def submit_voice_conversion(
         rec.progress = 0.15
         raise RuntimeError(
             "Seed-VC checkpoint files detected, but upstream neural Seed-VC runtime inference "
-            "requires the Seed-VC Python package installed in this worker environment."
+            "requires the Seed-VC Python package installed in this worker environment. "
+            "Use 'Acoustic Character Transform' (/voice-profiles/transform) for immediate local formant & timbre shaping."
         )
 
     rec = jobs.submit(f"voice_convert:{model_id}", _run_conversion)
     return {"accepted": True, "status": rec.status.value, "job_id": rec.id}
+
+
+# Acoustic timbre/formant presets for all 12 built-in synthetic vocalists (honestly labeled as DSP character shaping).
+_VOCALIST_DSP_PROFILES: Dict[str, Dict[str, float]] = {
+    "aurora_pop": {"formant_st": 1.6, "pitch_bias_st": 0.0, "drive": 1.15, "low_db": -2.0, "pres_db": 3.5, "air_db": 4.0, "width": 0.18},
+    "iris_ethereal": {"formant_st": 1.2, "pitch_bias_st": 0.0, "drive": 1.0, "low_db": -3.0, "pres_db": 1.8, "air_db": 5.0, "width": 0.35},
+    "serena_soul": {"formant_st": -0.6, "pitch_bias_st": 0.0, "drive": 1.35, "low_db": 2.2, "pres_db": 2.4, "air_db": 2.0, "width": 0.14},
+    "julian_tenore": {"formant_st": -1.4, "pitch_bias_st": 0.0, "drive": 1.4, "low_db": 0.5, "pres_db": 3.6, "air_db": 2.2, "width": 0.12},
+    "marcus_velvet": {"formant_st": -3.0, "pitch_bias_st": 0.0, "drive": 1.3, "low_db": 3.5, "pres_db": 1.5, "air_db": -0.5, "width": 0.15},
+    "morgana_gothic": {"formant_st": -1.2, "pitch_bias_st": 0.0, "drive": 1.25, "low_db": 2.8, "pres_db": 2.5, "air_db": 1.5, "width": 0.40},
+    "kael_arena": {"formant_st": -2.0, "pitch_bias_st": 0.0, "drive": 2.2, "low_db": 0.0, "pres_db": 4.2, "air_db": 2.5, "width": 0.22},
+    "nyx_industrial": {"formant_st": 0.5, "pitch_bias_st": 0.0, "drive": 2.8, "low_db": -1.5, "pres_db": 4.8, "air_db": 3.0, "width": 0.30},
+    "ragnar_harsh": {"formant_st": -5.0, "pitch_bias_st": 0.0, "drive": 3.6, "low_db": 4.5, "pres_db": 3.0, "air_db": 0.5, "width": 0.25},
+    "raven_fry": {"formant_st": -0.8, "pitch_bias_st": 0.0, "drive": 3.1, "low_db": -2.5, "pres_db": 5.0, "air_db": 3.8, "width": 0.24},
+    "lilith_shriek": {"formant_st": 2.4, "pitch_bias_st": 0.0, "drive": 3.4, "low_db": -4.0, "pres_db": 5.2, "air_db": 4.2, "width": 0.32},
+    "atlas_choir": {"formant_st": -1.6, "pitch_bias_st": 0.0, "drive": 1.15, "low_db": 2.0, "pres_db": 2.2, "air_db": 3.0, "width": 0.55},
+}
+
+
+def transform_voice_character(
+    profile_mgr: VoiceProfileManager,
+    source_wav_path: str,
+    target_id: str,
+    output_path: str,
+    pitch_shift_semitones: int = 0,
+    formant_shift_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Immediate local DSP formant/spectral-envelope & character transformation (distinct from neural Seed-VC)."""
+    import os
+    import tempfile
+    from scipy import signal
+
+    if not isinstance(source_wav_path, str) or not source_wav_path.strip() or "\x00" in source_wav_path:
+        raise ValueError("Invalid source WAV path.")
+    if not isinstance(output_path, str) or not output_path.strip() or "\x00" in output_path:
+        raise ValueError("Invalid output WAV path.")
+    if pitch_shift_semitones < -24 or pitch_shift_semitones > 24:
+        raise ValueError("pitch_shift_semitones must be between -24 and 24.")
+
+    src = Path(source_wav_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Source WAV file not found: {source_wav_path}")
+
+    synth_match = next((v for v in SYNTHETIC_VOCALISTS if v["id"] == target_id), None)
+    profile = None if synth_match else profile_mgr.get_profile(target_id)
+    if synth_match is None and profile is None:
+        raise KeyError(f"Target voice profile '{target_id}' was not found.")
+    if profile is not None and not profile.get("consent_confirmed"):
+        raise PermissionError("Target personal voice profile lacks verified owner consent.")
+
+    data, sr = sf.read(str(src), dtype="float32", always_2d=True)
+    if data.size == 0 or sr <= 0:
+        raise ValueError("Source audio contains no samples.")
+    mono = np.mean(data.astype(np.float64), axis=1)
+
+    cfg = dict(_VOCALIST_DSP_PROFILES.get(target_id, {"formant_st": 0.0, "pitch_bias_st": 0.0, "drive": 1.2, "low_db": 0.0, "pres_db": 2.0, "air_db": 1.5, "width": 0.15}))
+    if profile is not None:
+        # Derive subtle formant/register shift from personal profile's analyzed median F0 & style variant
+        style = str(profile.get("style_variant") or "natural").lower()
+        if style == "intimate":
+            cfg.update({"low_db": 1.8, "air_db": 3.5, "drive": 1.1, "width": 0.12})
+        elif style == "gothic":
+            cfg.update({"formant_st": -1.2, "low_db": 2.5, "air_db": 1.5, "width": 0.38})
+        elif style == "rock":
+            cfg.update({"drive": 2.1, "pres_db": 3.8, "air_db": 2.0, "width": 0.18})
+        elif style == "metal_harsh":
+            cfg.update({"formant_st": -1.8, "drive": 3.2, "pres_db": 4.6, "low_db": -1.0, "width": 0.24})
+        ref_sum = profile.get("acoustic_summary") or {}
+        target_f0 = ref_sum.get("median_f0_hz")
+        if isinstance(target_f0, (int, float)) and target_f0 > 60.0:
+            src_sum = analyze_vocal_reference(src)
+            src_f0 = src_sum.get("median_f0_hz")
+            if isinstance(src_f0, (int, float)) and src_f0 > 60.0:
+                delta_st = 12.0 * math.log2(float(target_f0) / float(src_f0))
+                cfg["formant_st"] = max(-4.5, min(4.5, delta_st * 0.35))
+
+    formant_st = float(formant_shift_override) if formant_shift_override is not None else float(cfg["formant_st"])
+    formant_st = max(-8.0, min(8.0, formant_st))
+    f_ratio = 2.0 ** (formant_st / 12.0)
+    p_ratio = 2.0 ** (float(pitch_shift_semitones) / 12.0)
+
+    # Cepstral spectral-envelope formant shift (+ optional clean pitch-ratio phase vocoder shift)
+    nfft = 2048
+    hop = 512
+    _, _, Z = signal.stft(mono, fs=sr, window="hann", nperseg=nfft, noverlap=nfft - hop, nfft=nfft)
+    mag = np.abs(Z)
+    phase = np.angle(Z)
+    n_bins, n_frames = mag.shape
+
+    max_mag = float(np.max(mag)) if mag.size else 1.0
+    eps = max(1e-6, max_mag * 1e-4)
+    log_mag = np.log(np.maximum(mag, eps))
+    # Cepstral liftering cutoff (~0.75 ms) isolates smooth vocal tract formant envelope
+    cep = np.fft.irfft(log_mag, n=nfft, axis=0)
+    cutoff = max(6, min(nfft // 4, int(round(0.00075 * sr))))
+    lifter = np.zeros(nfft, dtype=np.float64)
+    lifter[:cutoff] = 1.0
+    lifter[nfft - cutoff + 1 :] = 1.0
+    env = np.exp(np.clip(np.fft.rfft(cep * lifter[:, None], axis=0).real, -14.0, 14.0))
+    fine = mag / np.maximum(env, eps)
+
+    bins_idx = np.arange(n_bins, dtype=np.float64)
+    if abs(p_ratio - 1.0) > 1e-3:
+        src_p = bins_idx / p_ratio
+        fine_shifted = np.zeros_like(fine)
+        phase_out = np.zeros_like(phase)
+        dphi_exp = 2.0 * np.pi * bins_idx * hop / nfft
+        prev_ph = np.zeros(n_bins, dtype=np.float64)
+        synth_ph = np.zeros(n_bins, dtype=np.float64)
+        for fi in range(n_frames):
+            ph = phase[:, fi]
+            dp = np.angle(np.exp(1j * (ph - prev_ph - dphi_exp)))
+            omega = (2.0 * np.pi * bins_idx / nfft) + dp / hop
+            prev_ph = ph
+            fine_shifted[:, fi] = np.interp(src_p, bins_idx, fine[:, fi], left=0.0, right=0.0)
+            omega_s = np.interp(src_p, bins_idx, omega, left=0.0, right=0.0) * p_ratio
+            synth_ph = ph if fi == 0 else np.angle(np.exp(1j * (synth_ph + omega_s * hop)))
+            phase_out[:, fi] = synth_ph
+        fine = fine_shifted
+        phase = phase_out
+
+    env_src = bins_idx / f_ratio
+    env_shifted = np.vstack([
+        np.interp(env_src, bins_idx, env[:, fi], left=env[0, fi], right=0.0)
+        for fi in range(n_frames)
+    ]).T
+    Z_out = (fine * env_shifted) * np.exp(1j * phase)
+    _, y = signal.istft(Z_out, fs=sr, window="hann", nperseg=nfft, noverlap=nfft - hop, nfft=nfft)
+    y = np.real(y[: mono.shape[0]])
+
+    # Apply subtle character EQ + harmonic drive + optional stereo micro-doubler width
+    from .backends.vocal_enhancer import _biquad_highshelf_sos, _biquad_peaking_sos
+
+    if abs(cfg["low_db"]) > 0.1:
+        y = signal.sosfilt(_biquad_peaking_sos(180.0, cfg["low_db"], 0.85, sr), y)
+    if abs(cfg["pres_db"]) > 0.1:
+        y = signal.sosfilt(_biquad_peaking_sos(3200.0, cfg["pres_db"], 1.1, sr), y)
+    if abs(cfg["air_db"]) > 0.1:
+        y = signal.sosfilt(_biquad_highshelf_sos(8500.0, cfg["air_db"], sr), y)
+
+    # Normalize gently before drive so saturation responds consistently
+    rms = float(np.sqrt(np.mean(y * y)))
+    if rms > 1e-6:
+        y = y * (0.14 / rms)
+    drive = float(cfg["drive"])
+    if drive > 1.05:
+        sat = np.tanh(y * drive) / math.tanh(drive)
+        wet = min(0.55, (drive - 1.0) * 0.22)
+        y = (1.0 - wet) * y + wet * sat
+
+    # Subtle Haas/chorus stereo width for choral/gothic/arena characters
+    width = float(cfg["width"])
+    delay_samp = max(1, int(sr * 0.011))
+    y_l = y.copy()
+    y_r = y.copy()
+    if width > 0.05 and y.shape[0] > delay_samp + 4:
+        delayed = np.concatenate([np.zeros(delay_samp), y[:-delay_samp]])
+        y_l = y + delayed * (width * 0.22)
+        y_r = y - delayed * (width * 0.22)
+    stereo = np.stack([y_l, y_r], axis=1)
+    pk = float(np.max(np.abs(stereo)))
+    ceil = 10.0 ** (-1.5 / 20.0)
+    if pk > ceil:
+        stereo *= ceil / pk
+
+    out = Path(output_path)
+    out_abs = out.resolve()
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".vb_vxf_", suffix=".wav", dir=str(out_abs.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        sf.write(str(tmp_path), np.clip(stereo, -0.99, 0.99).astype(np.float32), sr, format="WAV", subtype="PCM_24")
+        os.replace(str(tmp_path), str(out_abs))
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return {
+        "accepted": True,
+        "status": "completed",
+        "mode": "dsp_character",
+        "target_id": target_id,
+        "target_name": synth_match["name"] if synth_match else profile["name"],  # type: ignore[index]
+        "output_path": str(out),
+        "sample_rate": int(sr),
+        "frame_count": int(stereo.shape[0]),
+        "pitch_shift_semitones": int(pitch_shift_semitones),
+        "formant_shift_semitones": round(formant_st, 2),
+        "note": (
+            "Applied local acoustic formant/timbre character shaping (non-destructive). "
+            "Note: DSP character transformation reshapes tone/register rather than full neural Seed-VC identity cloning."
+        ),
+    }

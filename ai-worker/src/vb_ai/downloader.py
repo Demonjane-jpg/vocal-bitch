@@ -1,20 +1,27 @@
-"""Real Hugging Face model snapshot downloader & storage remover with license gating."""
+"""Real Hugging Face / TorchAudio / ONNX model snapshot downloader & storage remover."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import shutil
 import stat
 import threading
 from typing import Any
+import urllib.request
 
 from huggingface_hub import snapshot_download
 
 from ._storage_utils import ensure_inside_dir
 from .job_queue import JobQueue, JobRecord
 from .model_manager import ModelManager
+
+_KOKORO_RELEASE_URLS = {
+    "kokoro-v1.0.onnx": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
+    "voices-v1.0.bin": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+}
 
 
 class _DownloadCancelled(Exception):
@@ -72,6 +79,65 @@ def _handle_remove_readonly(func: Any, path: str, exc: BaseException) -> None:
         raise exc
 
 
+def _download_hdemucs_sync(target_dir: Path, cancel_event: threading.Event, rec: JobRecord) -> str:
+    if cancel_event.is_set():
+        raise _DownloadCancelled("Download cancelled by user.")
+    import torch
+    import torchaudio
+
+    rec.stage = "Downloading Hybrid Demucs weights (319 MB)"
+    rec.progress = 0.15
+    target_dir.mkdir(parents=True, exist_ok=True)
+    prev_dir = torch.hub.get_dir()
+    try:
+        torch.hub.set_dir(str(target_dir))
+        mdl = torchaudio.pipelines.HDEMUCS_HIGH_MUSDB_PLUS.get_model()
+        del mdl
+    finally:
+        torch.hub.set_dir(prev_dir)
+    if cancel_event.is_set():
+        raise _DownloadCancelled("Download cancelled by user.")
+    marker = target_dir / "hdemucs_ready.json"
+    marker.write_text(json.dumps({"pipeline": "HDEMUCS_HIGH_MUSDB_PLUS", "sample_rate": 44100}), encoding="utf-8")
+    rec.progress = 0.95
+    return str(target_dir)
+
+
+def _download_kokoro_sync(target_dir: Path, cancel_event: threading.Event, rec: JobRecord) -> str:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    items = list(_KOKORO_RELEASE_URLS.items())
+    for idx, (fname, url) in enumerate(items):
+        if cancel_event.is_set():
+            raise _DownloadCancelled("Download cancelled by user.")
+        dest = target_dir / fname
+        if dest.is_file() and dest.stat().st_size > 1_000_000:
+            continue
+        rec.stage = f"Downloading {fname}"
+        tmp = target_dir / f".{fname}.part"
+        req = urllib.request.Request(url, headers={"User-Agent": "VocalBitch/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=240) as resp, tmp.open("wb") as fp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                done = 0
+                while True:
+                    if cancel_event.is_set():
+                        raise _DownloadCancelled("Download cancelled by user.")
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    fp.write(chunk)
+                    done += len(chunk)
+                    if total > 0:
+                        base = 0.05 + (idx / len(items)) * 0.9
+                        span = 0.9 / len(items)
+                        rec.progress = round(base + span * min(1.0, done / total), 3)
+            os.replace(str(tmp), str(dest))
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    return str(target_dir)
+
+
 def start_model_download(
     mgr: ModelManager,
     jobs: JobQueue,
@@ -96,17 +162,23 @@ def start_model_download(
     cancel_event = threading.Event()
 
     async def _download_task(rec: JobRecord) -> dict:
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
         rec.stage = f"Downloading {entry.repo_id}"
         rec.progress = 0.05
         target_dir.mkdir(parents=True, exist_ok=True)
-        tqdm_cls = _make_cancel_tqdm(cancel_event, rec)
         try:
-            downloaded_path = await asyncio.to_thread(
-                snapshot_download,
-                repo_id=entry.repo_id,
-                local_dir=str(target_dir),
-                tqdm_class=tqdm_cls,
-            )
+            if entry.repo_id.startswith("torchaudio://HDEMUCS"):
+                downloaded_path = await asyncio.to_thread(_download_hdemucs_sync, target_dir, cancel_event, rec)
+            elif entry.id == "kokoro-v1-onnx":
+                downloaded_path = await asyncio.to_thread(_download_kokoro_sync, target_dir, cancel_event, rec)
+            else:
+                tqdm_cls = _make_cancel_tqdm(cancel_event, rec)
+                downloaded_path = await asyncio.to_thread(
+                    snapshot_download,
+                    repo_id=entry.repo_id,
+                    local_dir=str(target_dir),
+                    tqdm_class=tqdm_cls,
+                )
         except _DownloadCancelled:
             raise asyncio.CancelledError("Download cancelled by user.")
         except Exception:

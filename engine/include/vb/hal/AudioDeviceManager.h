@@ -20,6 +20,7 @@ struct AudioDeviceInfo {
     bool isOutput = false;
     bool isDefault = false;
     uint32_t maxChannels = 2;
+    uint32_t nativeSampleRate = 0; // 0 if backend did not report native formats
 };
 
 struct AsioDriverInfo {
@@ -46,6 +47,8 @@ struct AudioDeviceConfig {
     uint32_t outputChannels = 2;
     uint32_t inputChannelIndex = 0;
     bool enableInput = true;
+    uint32_t captureNativeSampleRate = 0;
+    uint32_t playbackNativeSampleRate = 0;
 };
 
 struct DeviceTestResult {

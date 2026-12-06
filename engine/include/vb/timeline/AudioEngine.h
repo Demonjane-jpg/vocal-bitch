@@ -4,6 +4,7 @@
 #include "vb/dsp/MasteringChain.h"
 #include "vb/dsp/SongAnalyzer.h"
 #include "vb/dsp/SpectralNoiseReducer.h"
+#include "vb/dsp/VocalEnhancer.h"
 #include "vb/hal/AudioDeviceManager.h"
 #include "vb/io/CrashSafeRecorder.h"
 #include "vb/io/WaveformCache.h"
@@ -82,6 +83,13 @@ public:
         int64_t noiseEndSample,
         float strength,
         float floorDb,
+        std::string& errorOut,
+        bool autoProfile = false
+    );
+    VocalEnhanceResult enhanceVocalWavFile(
+        const std::string& inputPath,
+        const std::string& outputPath,
+        const VocalEnhanceConfig& cfg,
         std::string& errorOut
     );
 
@@ -252,9 +260,13 @@ private:
     mutable std::atomic<uint64_t> telemetrySeq_{0};
     EngineTelemetry telemetryBuffer_{};
 
-    // Scratch buffers for RT audio callback (pre-allocated for kMaxBlockFrames * 2)
+    // Scratch buffers & dedicated live monitoring FX chain (pre-allocated off RT thread)
     std::vector<float> rtRecordScratch_;
+    std::vector<float> rtMonitorScratch_;
     std::vector<float> rtStereoScratch_;
+    TrackEffectsChain rtMonitorChain_;
+    uint64_t rtMonitorSnapVersion_ = 0;
+    uint64_t rtMonitorTrackId_ = 0;
 
     // Declared LAST so AudioDeviceManager stops its RT callback thread BEFORE any other member is destroyed
     AudioDeviceManager deviceManager_;

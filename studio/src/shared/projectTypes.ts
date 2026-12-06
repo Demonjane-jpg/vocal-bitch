@@ -174,9 +174,12 @@ export interface AudioClip {
 export interface TakeMetrics {
   peakDb: number;
   rmsDb: number;
+  activeRmsDb?: number;
   clippingSamples: number;
   noiseFloorDb: number;
   silenceRatio: number;
+  detectedBandwidthHz?: number;
+  mudEnergyRatio?: number;
 }
 
 export interface VocalTake {
@@ -369,6 +372,7 @@ export interface ProjectTrack {
   solo: boolean;
   armed: boolean;
   monitorInput: boolean;
+  monitorProcessed?: boolean;
   isReference: boolean;
   inputGainDb: number;
   sendReverb: number;
@@ -563,6 +567,7 @@ export function normalizeProjectData(raw: Partial<ProjectData>): ProjectData {
       solo: Boolean(t.solo),
       armed: Boolean(t.armed),
       monitorInput: Boolean(t.monitorInput),
+      monitorProcessed: t.monitorProcessed === undefined ? true : Boolean(t.monitorProcessed),
       isReference: t.isReference ?? role === 'reference',
       inputGainDb: Number.isFinite(t.inputGainDb) ? t.inputGainDb : 0,
       sendReverb: Number.isFinite(t.sendReverb) ? Math.max(0, Math.min(1, t.sendReverb)) : 0,

@@ -14,9 +14,11 @@ interface ProducerAction {
     | 'set_tempo_and_key'
     | 'add_track'
     | 'open_widget'
-    | 'analyze_mix';
+    | 'analyze_mix'
+    | 'enhance_vocal';
   label: string;
   presetId?: string;
+  mode?: string;
   tempoBpm?: number;
   musicalKey?: string;
   name?: string;
@@ -37,12 +39,13 @@ export const AiProducerWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const [engineLabel, setEngineLabel] = useState<string>('');
   const [appliedNote, setAppliedNote] = useState<{ text: string; isError: boolean } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
-  // Hydrate persistent producer history on mount
+  // Hydrate persistent producer history & active LLM status on mount
   useEffect(() => {
     let cancelled = false;
     window.vbApi
@@ -53,6 +56,14 @@ export const AiProducerWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => {
         if (Array.isArray(data?.history)) {
           setTurns(data.history);
         }
+      })
+      .catch(() => undefined);
+    window.vbApi
+      ?.aiRequest('GET', '/producer/status')
+      .then((res) => {
+        if (cancelled) return;
+        const st = res as { llm_installed?: boolean; engine?: string };
+        setEngineLabel(st?.llm_installed ? 'Qwen 2.5 3B LLM' : 'Rule Planner');
       })
       .catch(() => undefined);
     return () => {
@@ -128,6 +139,58 @@ export const AiProducerWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => {
     } else if (act.type === 'open_widget' && act.widgetType) {
       workspaceStore.openOrFocusWidget(act.widgetType);
       setAppliedNote({ text: `Focused '${act.widgetType}'.`, isError: false });
+    } else if (act.type === 'enhance_vocal') {
+      const clip = activeTrack?.clips.find((c) => c.id === projSnap.selectedClipId) ?? activeTrack?.clips[0];
+      const asset = clip ? projSnap.project.assets[clip.sourceId] : undefined;
+      if (!window.vbApi || !activeTrack || !clip || !asset?.absolutePath) {
+        workspaceStore.openOrFocusWidget('effects_rack');
+        setAppliedNote({ text: 'Select a recorded vocal clip on the timeline first.', isError: true });
+        return;
+      }
+      setActionBusy(true);
+      setAppliedNote({ text: 'Restoring & leveling vocal to 48 kHz...', isError: false });
+      try {
+        const snap = projectStore.getSnapshot();
+        const target = window.vbApi.prepareDerivedAudioPath
+          ? await window.vbApi.prepareDerivedAudioPath(snap.projectDir, 'renders', `${activeTrack.name}_ai_restored`, 'wav')
+          : await window.vbApi.prepareRecordingPath(snap.projectDir, `${activeTrack.name}_ai_restored`);
+        const aiRes = (await window.vbApi.aiRequest('POST', '/audio/enhance-vocal', {
+          input_wav_path: asset.absolutePath,
+          output_path: target.filePath,
+          mode: act.mode || 'auto',
+          strength: 0.78,
+          denoise: true
+        })) as { accepted?: boolean; output_path?: string; note?: string; message?: string };
+        if (!aiRes?.accepted || !aiRes.output_path) {
+          throw new Error(aiRes?.message || 'AI vocal enhancement failed.');
+        }
+        const loaded = (await window.vbApi.engineCall('audio.loadSource', {
+          sourceId: target.sourceId,
+          filePath: aiRes.output_path
+        })) as { frameCount?: number; originalSampleRate?: number } | null;
+        projectStore.updateClip(activeTrack.id, clip.id, { muted: true }, true);
+        projectStore.addAssetAndClip(
+          activeTrack.id,
+          {
+            sourceId: target.sourceId,
+            name: `${clip.name} (AI Restored 48k)`,
+            relativePath: target.relativePath,
+            absolutePath: aiRes.output_path,
+            sampleRate: snap.project.sampleRate || 48000,
+            originalSampleRate: loaded?.originalSampleRate || 48000,
+            frameCount: Math.max(1, Math.round(loaded?.frameCount || asset.frameCount)),
+            isOriginalRecording: false,
+            createdAt: new Date().toISOString()
+          },
+          clip.timelineStartSamples,
+          `${clip.name} (AI Restored 48k)`
+        );
+        setAppliedNote({ text: aiRes.note || 'AI restored vocal added (original muted & preserved).', isError: false });
+      } catch (e) {
+        setAppliedNote({ text: e instanceof Error ? e.message : 'Vocal enhance failed.', isError: true });
+      } finally {
+        setActionBusy(false);
+      }
     } else if (act.type === 'analyze_mix') {
       workspaceStore.openOrFocusWidget('song_analyzer');
       if (window.vbApi) {
@@ -165,10 +228,14 @@ export const AiProducerWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => {
         project_context: {
           tempoBpm: projSnap.project.tempoBpm,
           musicalKey: projSnap.project.musicalKey,
+          trackCount: projSnap.project.tracks.length,
           selectedTrackId: activeTrack?.id ?? null,
           tracks: projSnap.project.tracks.map((t) => ({ id: t.id, name: t.name, role: t.role }))
         }
-      })) as { reply: string; actions?: ProducerAction[]; lyrics_draft?: string | null };
+      })) as { reply: string; engine?: string; actions?: ProducerAction[]; lyrics_draft?: string | null };
+      if (res.engine) {
+        setEngineLabel(res.engine === 'rule_planner' ? 'Rule Planner' : 'Qwen 2.5 3B LLM');
+      }
 
       setTurns((prev) => [
         ...prev,
@@ -205,6 +272,22 @@ export const AiProducerWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => {
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             AI Producer {activeTrack ? `(${activeTrack.name})` : ''}
           </span>
+          {engineLabel && (
+            <span
+              style={{
+                fontSize: 9.5,
+                fontWeight: 600,
+                padding: '1px 6px',
+                borderRadius: 999,
+                background: 'var(--vb-surface-muted)',
+                border: '1px solid var(--vb-border)',
+                color: engineLabel.includes('Qwen') ? 'var(--vb-success)' : 'var(--vb-text-muted)',
+                flexShrink: 0
+              }}
+            >
+              {engineLabel}
+            </span>
+          )}
         </span>
         <button className="vb-btn" disabled={busy} onClick={() => void clearChat()} title="Clear producer history">
           <Trash2 size={12} /> Clear

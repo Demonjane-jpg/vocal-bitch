@@ -88,9 +88,9 @@ export const PitchEditorWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
   const [overrides, setOverrides] = useState<Record<number, NoteOverride>>({});
   const [keyRoot, setKeyRoot] = useState(0);
   const [scaleMask, setScaleMask] = useState(0x05ad);
-  const [strength, setStrength] = useState(0.85);
-  const [retuneSpeedMs, setRetuneSpeedMs] = useState(25);
-  const [humanize, setHumanize] = useState(0.25);
+  const [strength, setStrength] = useState(0.55);
+  const [retuneSpeedMs, setRetuneSpeedMs] = useState(55);
+  const [humanize, setHumanize] = useState(0.35);
   const [vibratoScale, setVibratoScale] = useState(1.0);
   const [formantShift, setFormantShift] = useState(0);
   const [preserveFormants, setPreserveFormants] = useState(true);
@@ -556,6 +556,45 @@ export const PitchEditorWidget: React.FC<WidgetProps> = ({ complexity, linkedTra
       </div>
 
       {/* Global Auto-Tune Controls */}
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', fontSize: 11 }}>
+        <button
+          className="vb-btn"
+          style={{ padding: '2px 7px', fontSize: 10.5 }}
+          onClick={() => {
+            setStrength(0.45);
+            setRetuneSpeedMs(70);
+            setHumanize(0.45);
+            setVibratoScale(1.0);
+          }}
+        >
+          Natural
+        </button>
+        <button
+          className="vb-btn"
+          style={{ padding: '2px 7px', fontSize: 10.5 }}
+          onClick={() => {
+            setStrength(0.68);
+            setRetuneSpeedMs(38);
+            setHumanize(0.25);
+            setVibratoScale(0.95);
+          }}
+        >
+          Modern Pop
+        </button>
+        <button
+          className="vb-btn"
+          style={{ padding: '2px 7px', fontSize: 10.5 }}
+          onClick={() => {
+            setStrength(0.95);
+            setRetuneSpeedMs(8);
+            setHumanize(0.05);
+            setVibratoScale(0.65);
+          }}
+        >
+          Tight / Hard Tune
+        </button>
+      </div>
+
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', fontSize: 11.5 }}>
         <label style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           Strength: {Math.round(strength * 100)}%

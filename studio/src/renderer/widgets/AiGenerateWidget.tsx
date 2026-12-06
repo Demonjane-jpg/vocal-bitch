@@ -20,6 +20,13 @@ interface JobStatus {
   stage?: string;
   progress?: number;
   error?: string | null;
+  result?: {
+    output_path?: string;
+    sample_rate?: number;
+    frame_count?: number;
+    duration_sec?: number;
+    device?: string;
+  } | null;
 }
 
 export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
@@ -29,13 +36,14 @@ export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
   const [prompt, setPrompt] = useState('');
   const [customLyrics, setCustomLyrics] = useState('');
   const [negativePrompt, setNegativePrompt] = useState('no robotic vocals, no excessive reverb');
-  const [durationDraft, setDurationDraft] = useState('120');
+  const [durationDraft, setDurationDraft] = useState('30');
   const [ackNonCommercial, setAckNonCommercial] = useState(false);
   const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [statusTone, setStatusTone] = useState<'info' | 'ok' | 'err'>('info');
   const [busy, setBusy] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const importedJobRef = useRef<string | null>(null);
 
   useEffect(() => projectStore.subscribe(setProjSnap), []);
 
@@ -69,7 +77,10 @@ export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
     };
   }, []);
 
-  const startJobPoll = (jobId: string) => {
+  const startJobPoll = (
+    jobId: string,
+    targetMeta: { sourceId: string; relativePath: string; filePath: string; label: string } | null
+  ) => {
     if (pollRef.current) clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
       if (!window.vbApi) return;
@@ -81,6 +92,55 @@ export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
             clearInterval(pollRef.current);
             pollRef.current = null;
           }
+          if (j.status === 'completed' && importedJobRef.current !== j.id) {
+            importedJobRef.current = j.id;
+            const outPath = j.result?.output_path || targetMeta?.filePath;
+            if (outPath) {
+              try {
+                const srcId = targetMeta?.sourceId || `aigen_${j.id}_${Date.now().toString(36)}`;
+                const loaded = (await window.vbApi.engineCall('audio.loadSource', {
+                  sourceId: srcId,
+                  filePath: outPath
+                })) as { frameCount?: number; originalSampleRate?: number } | null;
+                const frames = loaded?.frameCount ?? j.result?.frame_count ?? 0;
+                if (frames > 0) {
+                  const freshSr = Math.max(1, projectStore.getSnapshot().project.sampleRate || 48000);
+                  const trackTitle = targetMeta?.label || `AI Song (${j.id.slice(0, 6)})`;
+                  projectStore.addTrackWithAssetAndClip(
+                    trackTitle,
+                    'instrumental',
+                    {
+                      sourceId: srcId,
+                      name: trackTitle,
+                      relativePath: targetMeta?.relativePath || `audio/renders/${trackTitle}.wav`,
+                      absolutePath: outPath,
+                      sampleRate: freshSr,
+                      originalSampleRate: loaded?.originalSampleRate || j.result?.sample_rate || 48000,
+                      frameCount: Math.round(frames),
+                      isOriginalRecording: false,
+                      createdAt: new Date().toISOString()
+                    },
+                    0,
+                    trackTitle,
+                    { armed: false }
+                  );
+                  const durStr = j.result?.duration_sec ? `${j.result.duration_sec.toFixed(1)}s` : '';
+                  const devStr = j.result?.device ? ` on ${j.result.device.toUpperCase()}` : '';
+                  setStatusTone('ok');
+                  setStatusMsg(`Generated ${durStr} 48 kHz WAV${devStr} and added to Timeline!`);
+                  return;
+                }
+              } catch (loadErr) {
+                setStatusTone('err');
+                setStatusMsg(
+                  `Generated WAV saved at ${outPath}, but failed loading into Timeline: ${
+                    loadErr instanceof Error ? loadErr.message : 'unknown error'
+                  }`
+                );
+                return;
+              }
+            }
+          }
           setStatusTone(j.status === 'completed' ? 'ok' : 'err');
           setStatusMsg(
             j.error
@@ -91,7 +151,7 @@ export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
       } catch {
         // transient poll miss
       }
-    }, 1500);
+    }, 1000);
   };
 
   const currentModel = models.find((m) => m.id === selectedModel);
@@ -101,8 +161,8 @@ export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
     if (!window.vbApi || busy) return;
     const parsedDur = Number(durationDraft);
     const durationSec = Number.isFinite(parsedDur)
-      ? Math.max(15, Math.min(600, Math.round(parsedDur)))
-      : 120;
+      ? Math.max(5, Math.min(600, Math.round(parsedDur)))
+      : 30;
     setDurationDraft(String(durationSec));
 
     if (needsConsent && !ackNonCommercial) {
@@ -115,25 +175,41 @@ export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
     setStatusMsg(null);
     setActiveJob(null);
     try {
+      const snap = projectStore.getSnapshot();
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(snap.projectDir, 'renders', 'ai_song', 'wav')
+        : null;
+      const shortPrompt = prompt.trim().slice(0, 28) || 'AI Song';
       const res = (await window.vbApi.aiRequest('POST', '/generate/song', {
         model_id: selectedModel,
         prompt: prompt.trim(),
         lyrics: customLyrics,
         negative_prompt: negativePrompt,
         duration_sec: durationSec,
-        tempo_bpm: Number.isFinite(projSnap.project.tempoBpm) ? projSnap.project.tempoBpm : 120,
-        musical_key: projSnap.project.musicalKey,
+        tempo_bpm: Number.isFinite(snap.project.tempoBpm) ? snap.project.tempoBpm : 120,
+        musical_key: snap.project.musicalKey,
+        output_path: target?.filePath,
         acknowledge_non_commercial: ackNonCommercial
-      })) as { accepted?: boolean; status?: string; message?: string; job_id?: string };
+      })) as { accepted?: boolean; status?: string; message?: string; job_id?: string; output_path?: string };
 
       if (res.status === 'model_not_installed' || res.status === 'license_acknowledgment_required') {
         setStatusTone('err');
         setStatusMsg(res.message || `Model '${selectedModel}' returned status: ${res.status}.`);
       } else if (res.job_id) {
         setStatusTone('ok');
-        setStatusMsg(res.message || `Queued generation job ${res.job_id}.`);
-        setActiveJob({ id: res.job_id, status: res.status || 'queued', progress: 0 });
-        startJobPoll(res.job_id);
+        setStatusMsg(res.message || `Generating ${durationSec}s 48 kHz song (auto-imports to Timeline)...`);
+        setActiveJob({ id: res.job_id, status: res.status || 'queued', progress: 0.02 });
+        startJobPoll(
+          res.job_id,
+          target
+            ? {
+                sourceId: target.sourceId,
+                relativePath: target.relativePath,
+                filePath: res.output_path || target.filePath,
+                label: `AI: ${shortPrompt}`
+              }
+            : null
+        );
       } else {
         setStatusTone(res.accepted === false ? 'err' : 'info');
         setStatusMsg(res.message || `Response status: ${res.status ?? 'unknown'}.`);
@@ -246,30 +322,38 @@ export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
         </>
       )}
 
-      {complexity === 'advanced' && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr minmax(90px, 120px)', gap: 6 }}>
-          <input
-            className="vb-input"
-            placeholder="Negative prompt / exclusions..."
-            value={negativePrompt}
-            onChange={(e) => setNegativePrompt(e.target.value)}
-          />
-          <input
-            type="number"
-            className="vb-input"
-            min={15}
-            max={600}
-            step={1}
-            value={durationDraft}
-            onChange={(e) => setDurationDraft(e.target.value)}
-            onBlur={() => {
-              const n = Number(durationDraft);
-              const clamped = Number.isFinite(n) ? Math.max(15, Math.min(600, Math.round(n))) : 120;
-              setDurationDraft(String(clamped));
-            }}
-            title="Target duration (15-600 seconds)"
-            aria-label="Duration in seconds"
-          />
+      {complexity !== 'simple' && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <span style={{ color: 'var(--vb-text-secondary)' }}>Length:</span>
+            <input
+              type="number"
+              className="vb-input"
+              min={5}
+              max={600}
+              step={5}
+              value={durationDraft}
+              onChange={(e) => setDurationDraft(e.target.value)}
+              onBlur={() => {
+                const n = Number(durationDraft);
+                const clamped = Number.isFinite(n) ? Math.max(5, Math.min(600, Math.round(n))) : 30;
+                setDurationDraft(String(clamped));
+              }}
+              style={{ width: 72 }}
+              title="Target duration (5-600 seconds)"
+              aria-label="Duration in seconds"
+            />
+            <span>sec</span>
+          </label>
+          {complexity === 'advanced' && (
+            <input
+              className="vb-input"
+              style={{ flex: 1, minWidth: 140 }}
+              placeholder="Negative prompt / exclusions..."
+              value={negativePrompt}
+              onChange={(e) => setNegativePrompt(e.target.value)}
+            />
+          )}
         </div>
       )}
 
@@ -278,14 +362,25 @@ export const AiGenerateWidget: React.FC<WidgetProps> = ({ complexity }) => {
         disabled={busy || !prompt.trim() || (needsConsent && !ackNonCommercial)}
         onClick={() => void handleGenerate()}
       >
-        <Wand2 size={14} /> {busy ? 'Submitting...' : 'Generate Locally'}
+        <Wand2 size={14} /> {busy ? 'Submitting...' : 'Generate Locally & Add Track'}
       </button>
 
       {activeJob && ['queued', 'running'].includes(activeJob.status) && (
-        <div style={{ fontSize: 11, color: 'var(--vb-text-secondary)' }}>
-          Job {activeJob.id}: {activeJob.status}
-          {activeJob.stage ? ` (${activeJob.stage})` : ''} ·{' '}
-          {Math.round(Math.max(0, Math.min(1, Number(activeJob.progress ?? 0))) * 100)}%
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--vb-text-secondary)' }}>
+          <div>
+            {activeJob.stage || activeJob.status} ·{' '}
+            {Math.round(Math.max(0, Math.min(1, Number(activeJob.progress ?? 0))) * 100)}%
+          </div>
+          <div style={{ height: 6, borderRadius: 999, background: 'var(--vb-surface-muted)', overflow: 'hidden' }}>
+            <div
+              style={{
+                width: `${Math.round(Math.max(0.03, Math.min(1, Number(activeJob.progress ?? 0))) * 100)}%`,
+                height: '100%',
+                background: 'var(--vb-accent-gradient)',
+                transition: 'width 200ms ease'
+              }}
+            />
+          </div>
         </div>
       )}
 

@@ -616,9 +616,9 @@ std::string LocalRpcServer::handleVocalRpc(const std::string& method, const std:
         PitchCorrectionConfig cfg;
         cfg.keyRoot = jsonInt(cfgJ, "keyRoot", 0);
         cfg.scaleMask = static_cast<uint16_t>(jsonInt(cfgJ, "scaleMask", static_cast<int>(scale_masks::kChromatic)) & 0xFFFF);
-        cfg.strength = jsonFloat(cfgJ, "strength", 0.85f);
-        cfg.retuneSpeedMs = jsonFloat(cfgJ, "retuneSpeedMs", 25.0f);
-        cfg.humanize = jsonFloat(cfgJ, "humanize", 0.25f);
+        cfg.strength = jsonFloat(cfgJ, "strength", 0.55f);
+        cfg.retuneSpeedMs = jsonFloat(cfgJ, "retuneSpeedMs", 55.0f);
+        cfg.humanize = jsonFloat(cfgJ, "humanize", 0.35f);
         cfg.formantShiftSemitones = jsonFloat(cfgJ, "formantShiftSemitones", 0.0f);
         cfg.preserveFormants = jsonBool(cfgJ, "preserveFormants", true);
         cfg.vibratoScale = jsonFloat(cfgJ, "vibratoScale", 1.0f);
@@ -767,6 +767,46 @@ std::string LocalRpcServer::handleMasteringAndAnalysisRpc(
             {"durationSeconds", res.durationSeconds}
         });
     }
+    if (method == "audio.enhanceVocal") {
+        const std::string inputPath = jsonStr(params, "inputPath");
+        const std::string outputPath = jsonStr(params, "outputPath");
+        VocalEnhanceConfig cfg;
+        cfg.strength = jsonFloat(params, "strength", 0.72f);
+        cfg.cleanStrength = jsonFloat(params, "cleanStrength", 0.55f);
+        cfg.targetActiveRmsDb = jsonFloat(params, "targetActiveRmsDb", -18.0f);
+        cfg.ceilingDb = jsonFloat(params, "ceilingDb", -1.5f);
+        cfg.autoLevel = jsonBool(params, "autoLevel", true);
+        cfg.restoreAir = jsonBool(params, "restoreAir", true);
+        cfg.compress = jsonBool(params, "compress", true);
+        cfg.deMud = jsonBool(params, "deMud", true);
+        std::string err;
+        const auto res = engine_.enhanceVocalWavFile(inputPath, outputPath, cfg, err);
+        if (!res.ok) return errResp("enhance_error", err);
+        return okResp({
+            {"outputPath", outputPath},
+            {"frameCount", res.enhancedBuffer.frameCount},
+            {"sampleRate", res.enhancedBuffer.sampleRate},
+            {"inputPeakDb", res.inputPeakDb},
+            {"outputPeakDb", res.outputPeakDb},
+            {"inputRmsDb", res.inputRmsDb},
+            {"outputRmsDb", res.outputRmsDb},
+            {"inputActiveRmsDb", res.inputActiveRmsDb},
+            {"outputActiveRmsDb", res.outputActiveRmsDb},
+            {"detectedBandwidthHz", res.detectedBandwidthHz},
+            {"outputBandwidthHz", res.outputBandwidthHz},
+            {"inputMudRatio", res.inputMudRatio},
+            {"outputMudRatio", res.outputMudRatio},
+            {"inputAirRatio", res.inputAirRatio},
+            {"outputAirRatio", res.outputAirRatio},
+            {"appliedGainDb", res.appliedGainDb},
+            {"appliedMudCutDb", res.appliedMudCutDb},
+            {"appliedPresenceBoostDb", res.appliedPresenceBoostDb},
+            {"snrImprovementDb", res.snrImprovementDb},
+            {"suggestedGateThresholdDb", res.suggestedGateThresholdDb},
+            {"suggestedCompThresholdDb", res.suggestedCompThresholdDb},
+            {"suggestedDeEsserThresholdDb", res.suggestedDeEsserThresholdDb}
+        });
+    }
     return errResp("unknown_method", "Unknown RPC method: " + method);
 }
 
@@ -902,11 +942,11 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             const auto res = engine_.listDevices(api);
             json inputs = json::array();
             for (const auto& d : res.inputs) {
-                inputs.push_back({{"id", d.id}, {"name", d.name}, {"api", apiToString(d.api)}, {"isDefault", d.isDefault}, {"maxChannels", d.maxChannels}});
+                inputs.push_back({{"id", d.id}, {"name", d.name}, {"api", apiToString(d.api)}, {"isDefault", d.isDefault}, {"maxChannels", d.maxChannels}, {"nativeSampleRate", d.nativeSampleRate}});
             }
             json outputs = json::array();
             for (const auto& d : res.outputs) {
-                outputs.push_back({{"id", d.id}, {"name", d.name}, {"api", apiToString(d.api)}, {"isDefault", d.isDefault}, {"maxChannels", d.maxChannels}});
+                outputs.push_back({{"id", d.id}, {"name", d.name}, {"api", apiToString(d.api)}, {"isDefault", d.isDefault}, {"maxChannels", d.maxChannels}, {"nativeSampleRate", d.nativeSampleRate}});
             }
             json asio = json::array();
             for (const auto& a : res.asioDrivers) {
@@ -942,6 +982,8 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
                     {"configured", true},
                     {"sampleRate", active.sampleRate},
                     {"bufferSizeFrames", active.bufferSizeFrames},
+                    {"captureNativeSampleRate", active.captureNativeSampleRate},
+                    {"playbackNativeSampleRate", active.playbackNativeSampleRate},
                     {"latencyMs", engine_.getTelemetry().estimatedLatencyMs}
                 });
             } else {
@@ -1071,6 +1113,7 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
                     t.solo = jsonBool(tj, "solo", false);
                     t.armed = jsonBool(tj, "armed", false);
                     t.monitorInput = jsonBool(tj, "monitorInput", false);
+                    t.monitorProcessed = jsonBool(tj, "monitorProcessed", false);
                     t.isReference = jsonBool(tj, "isReference", false);
                     t.inputGainDb = jsonFloat(tj, "inputGainDb", 0.0f);
                     t.sendReverb = jsonFloat(tj, "sendReverb", 0.0f);
@@ -1188,7 +1231,7 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             );
             return okResp({{"synced", true}});
         }
-        if (method == "audio.analyzeSong" || method == "audio.measureMixLoudness" || method == "audio.exportMastered") {
+        if (method == "audio.analyzeSong" || method == "audio.measureMixLoudness" || method == "audio.exportMastered" || method == "audio.enhanceVocal") {
             return handleMasteringAndAnalysisRpc(method, safeDump(params), safeDump(id));
         }
         if (method == "audio.exportWav") {
@@ -1221,9 +1264,14 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             return okResp({
                 {"peakDb", m.peakDb},
                 {"rmsDb", m.rmsDb},
+                {"activeRmsDb", m.activeRmsDb},
                 {"clippingSamples", m.clippingSamples},
                 {"noiseFloorDb", m.estimatedNoiseFloorDb},
-                {"silenceRatio", m.silenceRatio}
+                {"silenceRatio", m.silenceRatio},
+                {"detectedBandwidthHz", m.detectedBandwidthHz},
+                {"mudEnergyRatio", m.mudEnergyRatio},
+                {"presenceEnergyRatio", m.presenceEnergyRatio},
+                {"airEnergyRatio", m.airEnergyRatio}
             });
         }
         if (method == "audio.denoiseWav") {
@@ -1231,10 +1279,11 @@ std::string LocalRpcServer::handleRequestLine(const std::string& line) {
             const std::string outputPath = jsonStr(params, "outputPath");
             const int64_t noiseStart = jsonI64(params, "noiseStartSample", 0);
             const int64_t noiseEnd = jsonI64(params, "noiseEndSample", 0);
-            const float strength = jsonFloat(params, "strength", 0.7f);
-            const float floorDb = jsonFloat(params, "floorDb", -28.0f);
+            const float strength = jsonFloat(params, "strength", 0.65f);
+            const float floorDb = jsonFloat(params, "floorDb", -24.0f);
+            const bool autoProfile = jsonBool(params, "autoProfile", false);
             std::string err;
-            const auto res = engine_.denoiseWavFile(inputPath, outputPath, noiseStart, noiseEnd, strength, floorDb, err);
+            const auto res = engine_.denoiseWavFile(inputPath, outputPath, noiseStart, noiseEnd, strength, floorDb, err, autoProfile);
             if (!res.ok) return errResp("denoise_error", err);
             return okResp({
                 {"outputPath", outputPath},

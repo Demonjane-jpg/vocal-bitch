@@ -31,7 +31,7 @@ function baseName(filePath: string): string {
 
 export const StemSeparatorWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => {
   const [projSnap, setProjSnap] = useState(() => projectStore.getSnapshot());
-  const [mode, setMode] = useState<'dsp_fast' | 'bs_roformer'>('dsp_fast');
+  const [mode, setMode] = useState<'hdemucs' | 'dsp_fast' | 'bs_roformer'>('hdemucs');
   const [muteOriginal, setMuteOriginal] = useState(true);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMsg | null>(null);
@@ -237,10 +237,11 @@ export const StemSeparatorWidget: React.FC<WidgetProps> = ({ linkedTrackId }) =>
         <select
           className="vb-select"
           value={mode}
-          onChange={(e) => setMode(e.target.value as 'dsp_fast' | 'bs_roformer')}
+          onChange={(e) => setMode(e.target.value as 'hdemucs' | 'dsp_fast' | 'bs_roformer')}
         >
-          <option value="dsp_fast">Local Spectral 4-Stem DSP (Offline Instant)</option>
-          <option value="bs_roformer">BS-RoFormer Neural (Requires Local Weights)</option>
+          <option value="hdemucs">Hybrid Demucs Neural 4-Stem (GPU Studio Quality)</option>
+          <option value="dsp_fast">Local HPSS Spectral 4-Stem DSP (Offline Instant)</option>
+          <option value="bs_roformer">BS-RoFormer Neural (Optional Plugin Weights)</option>
         </select>
       </label>
 

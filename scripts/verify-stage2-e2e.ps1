@@ -131,9 +131,12 @@ rpc("engine.shutdown")
 sock.close()
 proc.wait(timeout=5)
 
-# 4. Verify vb-ai-worker Stage 2 endpoints
+# 4. Verify vb-ai-worker Stage 2 endpoints against an isolated empty models dir
+empty_models = os.path.join(os.path.dirname(dry_wav), "empty_models")
+os.makedirs(empty_models, exist_ok=True)
 ai_env = os.environ.copy()
 ai_env["PYTHONPATH"] = ai_src
+ai_env["VB_MODELS_DIR"] = empty_models
 ai_proc = subprocess.Popen([ai_py, "-m", "vb_ai.server"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ai_env)
 try:
     ai_ready = json.loads(ai_proc.stdout.readline().strip())

@@ -45,6 +45,7 @@ struct TrackState {
     bool solo = false;
     bool armed = false;
     bool monitorInput = false;
+    bool monitorProcessed = false; // When true, headphone monitor passes through armed track's live FX chain (saved WAV remains pure dry!)
     bool isReference = false;
     float inputGainDb = 0.0f;
     float sendReverb = 0.0f;

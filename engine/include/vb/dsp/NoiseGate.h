@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vb/dsp/BiquadFilter.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -7,11 +8,11 @@ namespace vb {
 
 struct NoiseGateParams {
     bool enabled = false;
-    float thresholdDb = -48.0f;
-    float attackMs = 2.0f;
-    float holdMs = 60.0f;
-    float releaseMs = 140.0f;
-    float rangeDb = -36.0f;
+    float thresholdDb = -54.0f;
+    float attackMs = 3.0f;
+    float holdMs = 80.0f;
+    float releaseMs = 160.0f;
+    float rangeDb = -24.0f;
 };
 
 class NoiseGate {
@@ -27,6 +28,7 @@ private:
     float env_ = 0.0f;
     float currentGain_ = 1.0f;
     uint32_t holdSamplesRemaining_ = 0;
+    BiquadFilter sidechainHpf_;
 };
 
 } // namespace vb

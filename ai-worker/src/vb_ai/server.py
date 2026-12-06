@@ -25,11 +25,13 @@ from .backends.music_router import (
     submit_song_generation,
 )
 from .backends.sound_and_speech import (
+    KOKORO_VOICES,
     build_lyric_visual_timeline,
     generate_sound_effect,
     synthesize_speech,
 )
 from .backends.stem_separator import separate_stems_async
+from .backends.vocal_enhancer import enhance_vocal_wav
 from .downloader import remove_installed_model, start_model_download
 from .hardware import probe_hardware
 from .job_queue import JobQueue
@@ -40,6 +42,7 @@ from .voice_profiles import (
     SYNTHETIC_VOCALISTS,
     VoiceProfileManager,
     submit_voice_conversion,
+    transform_voice_character,
 )
 
 
@@ -55,15 +58,47 @@ class LyricsAnalyzeBody(BaseModel):
     lyrics: str = Field(max_length=200000)
 
 
+class LyricsGenerateBody(BaseModel):
+    topic: str = Field(min_length=1, max_length=4000)
+    genre: str = Field(default="Modern Pop", max_length=128)
+    mood: str = Field(default="emotional, anthemic", max_length=256)
+    tempo_bpm: float = Field(default=120.0, ge=20.0, le=300.0, allow_inf_nan=False)
+    musical_key: str = Field(default="A Minor", max_length=64)
+    structure: str = Field(
+        default="Verse 1, Pre-Chorus, Chorus, Verse 2, Chorus, Bridge, Final Chorus",
+        max_length=512,
+    )
+    existing_lyrics: str = Field(default="", max_length=20000)
+
+
+class EnhanceVocalBody(BaseModel):
+    input_wav_path: str = Field(min_length=1, max_length=4096)
+    output_path: str = Field(min_length=1, max_length=4096)
+    mode: str = Field(default="auto", max_length=32)
+    strength: float = Field(default=0.78, ge=0.0, le=1.0, allow_inf_nan=False)
+    denoise: bool = True
+    target_rms_db: float = Field(default=-18.0, ge=-28.0, le=-10.0, allow_inf_nan=False)
+    ceiling_db: float = Field(default=-1.5, ge=-6.0, le=-0.2, allow_inf_nan=False)
+
+
+class VoiceTransformBody(BaseModel):
+    source_wav_path: str = Field(min_length=1, max_length=4096)
+    target_id: str = Field(min_length=1, max_length=128)
+    output_path: str = Field(min_length=1, max_length=4096)
+    pitch_shift_semitones: int = Field(default=0, ge=-24, le=24)
+    formant_shift_semitones: Optional[float] = Field(default=None, ge=-8.0, le=8.0, allow_inf_nan=False)
+
+
 class SongGenerateBody(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
     prompt: str = Field(min_length=1, max_length=8000)
     lyrics: str = Field(default="", max_length=100000)
     negative_prompt: str = Field(default="", max_length=4000)
-    duration_sec: int = Field(default=120, ge=5, le=600)
+    duration_sec: int = Field(default=30, ge=5, le=600)
     tempo_bpm: float = Field(default=120.0, ge=20.0, le=300.0, allow_inf_nan=False)
     musical_key: str = Field(default="C Minor", max_length=64)
     seed: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
+    output_path: Optional[str] = Field(default=None, max_length=4096)
     acknowledge_non_commercial: bool = False
 
 
@@ -110,6 +145,7 @@ class ExtendSongBody(BaseModel):
     duration_sec: int = Field(default=30, ge=1, le=300)
     prompt: str = Field(default="", max_length=4000)
     lyrics: str = Field(default="", max_length=100000)
+    output_path: Optional[str] = Field(default=None, max_length=4096)
     acknowledge_non_commercial: bool = False
 
 
@@ -120,6 +156,7 @@ class InpaintSectionBody(BaseModel):
     end_sec: float = Field(gt=0.0, allow_inf_nan=False)
     prompt: str = Field(default="", max_length=4000)
     lyrics: str = Field(default="", max_length=100000)
+    output_path: Optional[str] = Field(default=None, max_length=4096)
     acknowledge_non_commercial: bool = False
 
 
@@ -129,6 +166,7 @@ class CoverRemixBody(BaseModel):
     style_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
     prompt: str = Field(default="", max_length=4000)
     lyrics: str = Field(default="", max_length=100000)
+    output_path: Optional[str] = Field(default=None, max_length=4096)
     acknowledge_non_commercial: bool = False
 
 
@@ -163,6 +201,7 @@ class SoundGenerateBody(BaseModel):
     output_path: str = Field(min_length=1, max_length=4096)
     mode: str = Field(default="procedural_dsp", max_length=32)
     seed: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
+    prompt: Optional[str] = Field(default=None, max_length=2000)
 
 
 class SpeechSynthesizeBody(BaseModel):
@@ -170,6 +209,7 @@ class SpeechSynthesizeBody(BaseModel):
     output_path: str = Field(min_length=1, max_length=4096)
     rate: int = Field(default=0, ge=-10, le=10)
     mode: str = Field(default="system_tts", max_length=32)
+    voice: str = Field(default="af_heart", max_length=64)
 
 
 class VisualTimelineBody(BaseModel):
@@ -191,7 +231,7 @@ def create_app(
     mgr = model_manager or ModelManager()
     profiles = profile_manager or VoiceProfileManager()
     loras = lora_manager or LoraManager()
-    producer = ProducerAgent()
+    producer = ProducerAgent(model_manager=mgr)
     jobs = JobQueue()
 
     @asynccontextmanager
@@ -265,6 +305,39 @@ def create_app(
     def lyrics_analyze(body: LyricsAnalyzeBody, _: None = Depends(require_auth)) -> dict:
         return analyze_lyrics(body.lyrics)
 
+    @app.post("/lyrics/generate")
+    def lyrics_generate(body: LyricsGenerateBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return producer.generate_lyrics(
+                topic=body.topic,
+                genre=body.genre,
+                mood=body.mood,
+                tempo_bpm=body.tempo_bpm,
+                musical_key=body.musical_key,
+                structure=body.structure,
+                existing_lyrics=body.existing_lyrics,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/audio/enhance-vocal")
+    def audio_enhance_vocal(body: EnhanceVocalBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return enhance_vocal_wav(
+                mgr=mgr,
+                input_wav_path=body.input_wav_path,
+                output_path=body.output_path,
+                mode=body.mode,
+                strength=body.strength,
+                denoise=body.denoise,
+                target_rms_db=body.target_rms_db,
+                ceiling_db=body.ceiling_db,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     @app.post("/generate/song")
     async def generate_song(body: SongGenerateBody, _: None = Depends(require_auth)) -> dict:
         req = SongGenerationRequest(
@@ -276,6 +349,7 @@ def create_app(
             tempo_bpm=body.tempo_bpm,
             musical_key=body.musical_key,
             seed=body.seed,
+            output_path=body.output_path,
             acknowledge_non_commercial=body.acknowledge_non_commercial,
         )
         try:
@@ -372,6 +446,26 @@ def create_app(
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/voice-profiles/transform")
+    def transform_voice(body: VoiceTransformBody, _: None = Depends(require_auth)) -> dict:
+        try:
+            return transform_voice_character(
+                profile_mgr=profiles,
+                source_wav_path=body.source_wav_path,
+                target_id=body.target_id,
+                output_path=body.output_path,
+                pitch_shift_semitones=body.pitch_shift_semitones,
+                formant_shift_override=body.formant_shift_semitones,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=_key_err_msg(exc)) from exc
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     @app.post("/stems/separate")
     async def stems_separate(body: StemSeparateBody, _: None = Depends(require_auth)) -> dict:
         try:
@@ -416,6 +510,7 @@ def create_app(
                 duration_sec=body.duration_sec,
                 prompt=body.prompt,
                 lyrics=body.lyrics,
+                output_path=body.output_path,
                 acknowledge_non_commercial=body.acknowledge_non_commercial,
             )
         except (FileNotFoundError, ValueError) as exc:
@@ -434,6 +529,7 @@ def create_app(
                 end_sec=body.end_sec,
                 prompt=body.prompt,
                 lyrics=body.lyrics,
+                output_path=body.output_path,
                 acknowledge_non_commercial=body.acknowledge_non_commercial,
             )
         except (FileNotFoundError, ValueError) as exc:
@@ -451,6 +547,7 @@ def create_app(
                 style_strength=body.style_strength,
                 prompt=body.prompt,
                 lyrics=body.lyrics,
+                output_path=body.output_path,
                 acknowledge_non_commercial=body.acknowledge_non_commercial,
             )
         except (FileNotFoundError, ValueError) as exc:
@@ -516,6 +613,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="LoRA project not found")
         return {"removed": True}
 
+    @app.get("/producer/status")
+    def producer_status(_: None = Depends(require_auth)) -> dict:
+        return producer.get_status()
+
     @app.post("/producer/chat")
     def producer_chat(body: ProducerChatBody, _: None = Depends(require_auth)) -> dict:
         try:
@@ -543,11 +644,19 @@ def create_app(
                 output_path=body.output_path,
                 mode=body.mode,
                 seed=body.seed,
+                prompt=body.prompt,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Audio write error: {exc}") from exc
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=f"Audio generation error: {exc}") from exc
+
+    @app.get("/speech/voices")
+    def speech_voices(_: None = Depends(require_auth)) -> dict:
+        return {
+            "kokoro_installed": mgr.is_installed("kokoro-v1-onnx"),
+            "voices": KOKORO_VOICES,
+        }
 
     @app.post("/speech/synthesize")
     def speech_synthesize(body: SpeechSynthesizeBody, _: None = Depends(require_auth)) -> dict:
@@ -558,6 +667,7 @@ def create_app(
                 output_path=body.output_path,
                 rate=body.rate,
                 mode=body.mode,
+                voice=body.voice,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

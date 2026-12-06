@@ -87,18 +87,30 @@ bool decodeHexId(const std::string& hex, ma_device_id& idOut) {
     return true;
 }
 
-uint32_t queryMaxChannels(ma_context* ctx, ma_device_type type, const ma_device_id& id, uint32_t fallback) {
+struct QueriedDeviceCaps {
+    uint32_t maxChannels = 2;
+    uint32_t nativeSampleRate = 0;
+};
+
+QueriedDeviceCaps queryDeviceCaps(ma_context* ctx, ma_device_type type, const ma_device_id& id, uint32_t fallbackCh) {
+    QueriedDeviceCaps caps{ fallbackCh, 0 };
     ma_device_info detail{};
     if (ma_context_get_device_info(ctx, type, &id, &detail) != MA_SUCCESS || detail.nativeDataFormatCount == 0) {
-        return fallback;
+        return caps;
     }
     uint32_t maxCh = 0;
+    uint32_t maxSr = 0;
     for (ma_uint32 k = 0; k < detail.nativeDataFormatCount; ++k) {
         if (detail.nativeDataFormats[k].channels > maxCh) {
             maxCh = detail.nativeDataFormats[k].channels;
         }
+        if (detail.nativeDataFormats[k].sampleRate > maxSr) {
+            maxSr = detail.nativeDataFormats[k].sampleRate;
+        }
     }
-    return maxCh > 0 ? maxCh : fallback;
+    caps.maxChannels = maxCh > 0 ? maxCh : fallbackCh;
+    caps.nativeSampleRate = maxSr;
+    return caps;
 }
 
 } // namespace
@@ -238,7 +250,9 @@ DeviceEnumerationResult AudioDeviceManager::enumerateDevices(AudioApi api) {
             dev.api = api;
             dev.isInput = true;
             dev.isDefault = captureInfos[i].isDefault != 0;
-            dev.maxChannels = queryMaxChannels(&ctx, ma_device_type_capture, captureInfos[i].id, 2);
+            const auto caps = queryDeviceCaps(&ctx, ma_device_type_capture, captureInfos[i].id, 2);
+            dev.maxChannels = caps.maxChannels;
+            dev.nativeSampleRate = caps.nativeSampleRate;
             out.inputs.push_back(std::move(dev));
         }
         for (ma_uint32 i = 0; i < playbackCount; ++i) {
@@ -248,7 +262,9 @@ DeviceEnumerationResult AudioDeviceManager::enumerateDevices(AudioApi api) {
             dev.api = api;
             dev.isOutput = true;
             dev.isDefault = playbackInfos[i].isDefault != 0;
-            dev.maxChannels = queryMaxChannels(&ctx, ma_device_type_playback, playbackInfos[i].id, 2);
+            const auto caps = queryDeviceCaps(&ctx, ma_device_type_playback, playbackInfos[i].id, 2);
+            dev.maxChannels = caps.maxChannels;
+            dev.nativeSampleRate = caps.nativeSampleRate;
             out.outputs.push_back(std::move(dev));
         }
     } else {
@@ -313,6 +329,10 @@ bool AudioDeviceManager::openAndStart(const AudioDeviceConfig& config, AudioProc
     devCfg.dataCallback = &Impl::dataCallback;
     devCfg.notificationCallback = &Impl::notificationCallback;
     devCfg.pUserData = impl_.get();
+    devCfg.wasapi.usage = ma_wasapi_usage_pro_audio;
+    devCfg.wasapi.noHardwareOffloading = MA_TRUE;
+    devCfg.resampling.algorithm = ma_resample_algorithm_linear;
+    devCfg.resampling.linear.lpfOrder = MA_MAX_FILTER_ORDER;
 
     devCfg.playback.format = ma_format_f32;
     devCfg.playback.channels = config.outputChannels == 0 ? 2 : std::min<uint32_t>(config.outputChannels, 32);
@@ -344,6 +364,8 @@ bool AudioDeviceManager::openAndStart(const AudioDeviceConfig& config, AudioProc
         pbOnly.dataCallback = &Impl::dataCallback;
         pbOnly.notificationCallback = &Impl::notificationCallback;
         pbOnly.pUserData = impl_.get();
+        pbOnly.wasapi = devCfg.wasapi;
+        pbOnly.resampling = devCfg.resampling;
         pbOnly.playback = devCfg.playback;
         initRes = ma_device_init(&impl_->context, &pbOnly, &impl_->device);
     }
@@ -366,6 +388,8 @@ bool AudioDeviceManager::openAndStart(const AudioDeviceConfig& config, AudioProc
     const uint32_t actualRate = impl_->device.sampleRate > 0 ? impl_->device.sampleRate : config.sampleRate;
     activeConfig_.sampleRate = actualRate;
     activeConfig_.bufferSizeFrames = actualFrames;
+    activeConfig_.captureNativeSampleRate = captureActive ? impl_->device.capture.internalSampleRate : 0;
+    activeConfig_.playbackNativeSampleRate = impl_->device.playback.internalSampleRate;
 
     const float latMs = (static_cast<float>(actualFrames) / static_cast<float>(std::max<uint32_t>(1, actualRate))) * 1000.0f;
     estimatedLatencyMs_.store(latMs, std::memory_order_release);
@@ -474,6 +498,10 @@ DeviceTestResult AudioDeviceManager::testDeviceConfig(const AudioDeviceConfig& c
     devCfg.sampleRate = config.sampleRate;
     devCfg.periodSizeInFrames = config.bufferSizeFrames;
     devCfg.playback.format = ma_format_f32;
+    devCfg.wasapi.usage = ma_wasapi_usage_pro_audio;
+    devCfg.wasapi.noHardwareOffloading = MA_TRUE;
+    devCfg.resampling.algorithm = ma_resample_algorithm_linear;
+    devCfg.resampling.linear.lpfOrder = MA_MAX_FILTER_ORDER;
     devCfg.playback.channels = config.outputChannels == 0 ? 2 : std::min<uint32_t>(config.outputChannels, 32);
     devCfg.playback.shareMode = (config.api == AudioApi::WasapiExclusive) ? ma_share_mode_exclusive : ma_share_mode_shared;
     devCfg.capture.format = ma_format_f32;

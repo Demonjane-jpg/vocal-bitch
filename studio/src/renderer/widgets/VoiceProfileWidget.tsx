@@ -178,6 +178,71 @@ export const VoiceProfileWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => 
     }
   };
 
+  const runCharacterTransform = async () => {
+    if (!window.vbApi || !selectedAsset?.absolutePath || !selectedClip || !convertTargetId || busyKey) return;
+    setBusyKey('transform');
+    setStatus({ text: 'Applying local acoustic formant & character transform...', tone: 'info' });
+    try {
+      const snap = projectStore.getSnapshot();
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(snap.projectDir, 'renders', `voice_${convertTargetId}`, 'wav')
+        : await window.vbApi.prepareRecordingPath(snap.projectDir, `voice_${convertTargetId}`);
+
+      const res = (await window.vbApi.aiRequest('POST', '/voice-profiles/transform', {
+        source_wav_path: selectedAsset.absolutePath,
+        target_id: convertTargetId,
+        output_path: target.filePath,
+        pitch_shift_semitones: Math.max(-24, Math.min(24, Math.round(pitchShift)))
+      })) as {
+        accepted?: boolean;
+        output_path?: string;
+        target_name?: string;
+        formant_shift_semitones?: number;
+        sample_rate?: number;
+        frame_count?: number;
+        message?: string;
+      };
+      if (!mountedRef.current) return;
+      if (!res?.accepted || !res.output_path) {
+        setStatus({ text: res?.message || 'Voice character transform failed.', tone: 'warning' });
+        return;
+      }
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
+        sourceId: target.sourceId,
+        filePath: res.output_path
+      })) as { frameCount?: number; originalSampleRate?: number } | null;
+      const freshSr = projectStore.getSnapshot().project.sampleRate || 48000;
+      const label = `${selectedClip.name} → ${res.target_name || convertTargetId}`;
+      projectStore.addTrackWithAssetAndClip(
+        label,
+        'lead_vocal',
+        {
+          sourceId: target.sourceId,
+          name: label,
+          relativePath: target.relativePath,
+          absolutePath: res.output_path,
+          sampleRate: freshSr,
+          originalSampleRate: loaded?.originalSampleRate || res.sample_rate || freshSr,
+          frameCount: Math.max(1, Math.round(loaded?.frameCount || res.frame_count || selectedAsset.frameCount)),
+          isOriginalRecording: false,
+          createdAt: new Date().toISOString()
+        },
+        selectedClip.timelineStartSamples,
+        label,
+        { armed: false }
+      );
+      setStatus({
+        text: `Added '${label}' (formant ${(res.formant_shift_semitones ?? 0) >= 0 ? '+' : ''}${res.formant_shift_semitones ?? 0} st, local DSP character transform).`,
+        tone: 'success'
+      });
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setStatus({ text: e instanceof Error ? e.message : 'Character transform failed.', tone: 'error' });
+    } finally {
+      if (mountedRef.current) setBusyKey(null);
+    }
+  };
+
   const submitConversion = async () => {
     if (!window.vbApi || !selectedAsset?.absolutePath || !convertTargetId || busyKey) return;
     setBusyKey('convert');
@@ -353,13 +418,24 @@ export const VoiceProfileWidget: React.FC<WidgetProps> = ({ linkedTrackId }) => 
             />
             Acknowledge model license terms if non-commercial weights are selected.
           </label>
-          <button
-            className="vb-btn"
-            disabled={anyBusy || !selectedAsset?.absolutePath || !convertTargetId}
-            onClick={() => void submitConversion()}
-          >
-            <Sparkles size={12} /> {busyKey === 'convert' ? 'Submitting...' : 'Queue Voice Conversion (Seed-VC)'}
-          </button>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button
+              className="vb-btn vb-btn-primary"
+              disabled={anyBusy || !selectedAsset?.absolutePath || !convertTargetId}
+              onClick={() => void runCharacterTransform()}
+              title="Immediate offline formant, pitch, EQ & grit shaping matched to the chosen vocalist/profile (non-destructive)"
+            >
+              <Sparkles size={12} /> {busyKey === 'transform' ? 'Transforming...' : 'Transform Character (Instant DSP)'}
+            </button>
+            <button
+              className="vb-btn"
+              disabled={anyBusy || !selectedAsset?.absolutePath || !convertTargetId}
+              onClick={() => void submitConversion()}
+              title="Requires optional neural Seed-VC checkpoint & runtime"
+            >
+              {busyKey === 'convert' ? 'Submitting...' : 'Seed-VC Neural (Optional)'}
+            </button>
+          </div>
         </div>
 
         <div style={{ fontWeight: 700, marginTop: 2 }}>Personal Voice Profiles ({profiles.length})</div>

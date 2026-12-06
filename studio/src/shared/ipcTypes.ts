@@ -17,6 +17,7 @@ export interface AudioDeviceEntry {
   api: AudioApiType;
   isDefault: boolean;
   maxChannels: number;
+  nativeSampleRate?: number;
 }
 
 export interface DeviceListResponse {

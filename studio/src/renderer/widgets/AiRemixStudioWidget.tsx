@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw, Wand2 } from 'lucide-react';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { projectStore } from '../stores/projectStore';
@@ -13,8 +13,8 @@ interface ModelEntry {
 }
 
 const TASK_CAPABILITY: Record<'extend' | 'inpaint' | 'cover', string> = {
-  extend: 'extend',
-  inpaint: 'inpaint',
+  extend: 'repaint',
+  inpaint: 'repaint',
   cover: 'cover'
 };
 
@@ -33,8 +33,15 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = ({ complexity, linkedT
   const [ackNonCommercial, setAckNonCommercial] = useState(false);
   const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
   const [busy, setBusy] = useState(false);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  useEffect(() => projectStore.subscribe(setProjSnap), []);
+  useEffect(() => {
+    const unsub = projectStore.subscribe(setProjSnap);
+    return () => {
+      if (pollRef.current) clearInterval(pollRef.current);
+      unsub();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -95,6 +102,10 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = ({ complexity, linkedT
     setEndDraft(String(endSec));
     setBusy(true);
     try {
+      const snap = projectStore.getSnapshot();
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(snap.projectDir, 'renders', `ai_${task}`, 'wav')
+        : null;
       const endpoint =
         task === 'extend' ? '/generate/extend' : task === 'inpaint' ? '/generate/inpaint' : '/generate/cover';
       const body =
@@ -106,6 +117,7 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = ({ complexity, linkedT
               duration_sec: durationSec,
               prompt: prompt.trim(),
               lyrics,
+              output_path: target?.filePath,
               acknowledge_non_commercial: ackNonCommercial
             }
           : task === 'inpaint'
@@ -116,6 +128,7 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = ({ complexity, linkedT
               end_sec: endSec,
               prompt: prompt.trim(),
               lyrics,
+              output_path: target?.filePath,
               acknowledge_non_commercial: ackNonCommercial
             }
           : {
@@ -124,6 +137,7 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = ({ complexity, linkedT
               style_strength: Math.max(0.1, Math.min(1.0, styleStrength)),
               prompt: prompt.trim(),
               lyrics,
+              output_path: target?.filePath,
               acknowledge_non_commercial: ackNonCommercial
             };
 
@@ -131,12 +145,76 @@ export const AiRemixStudioWidget: React.FC<WidgetProps> = ({ complexity, linkedT
         accepted?: boolean;
         status: string;
         job_id?: string;
+        output_path?: string;
         message?: string;
       };
-      setStatus({
-        text: res.message || `Job ${res.job_id ?? ''} status: ${res.status}`,
-        tone: res.accepted ? 'ok' : 'warn'
-      });
+      if (res.accepted && res.job_id) {
+        const jid = res.job_id;
+        const label = `${asset.name} (${task})`;
+        setStatus({ text: `Running ${task} job ${jid} (auto-imports to Timeline)...`, tone: 'ok' });
+        if (pollRef.current) clearInterval(pollRef.current);
+        pollRef.current = setInterval(async () => {
+          if (!window.vbApi) return;
+          try {
+            const job = (await window.vbApi.aiRequest('GET', `/jobs/${encodeURIComponent(jid)}`)) as {
+              status?: string;
+              stage?: string;
+              progress?: number;
+              error?: string;
+              result?: { output_path?: string; frame_count?: number; sample_rate?: number };
+            };
+            if (job.status === 'completed') {
+              if (pollRef.current) clearInterval(pollRef.current);
+              pollRef.current = null;
+              const outPath = job.result?.output_path || res.output_path || target?.filePath;
+              if (outPath) {
+                const srcId = target?.sourceId || `airemix_${jid}`;
+                const loaded = (await window.vbApi.engineCall('audio.loadSource', {
+                  sourceId: srcId,
+                  filePath: outPath
+                })) as { frameCount?: number; originalSampleRate?: number } | null;
+                const frames = loaded?.frameCount ?? job.result?.frame_count ?? 0;
+                if (frames > 0) {
+                  const freshSr = projectStore.getSnapshot().project.sampleRate || 48000;
+                  projectStore.addTrackWithAssetAndClip(
+                    label,
+                    'instrumental',
+                    {
+                      sourceId: srcId,
+                      name: label,
+                      relativePath: target?.relativePath || `audio/renders/${label}.wav`,
+                      absolutePath: outPath,
+                      sampleRate: freshSr,
+                      originalSampleRate: loaded?.originalSampleRate || job.result?.sample_rate || 48000,
+                      frameCount: Math.round(frames),
+                      isOriginalRecording: false,
+                      createdAt: new Date().toISOString()
+                    },
+                    0,
+                    label,
+                    { armed: false }
+                  );
+                }
+              }
+              setStatus({ text: `Completed ${task} and loaded onto Timeline!`, tone: 'ok' });
+            } else if (job.status === 'failed' || job.status === 'cancelled') {
+              if (pollRef.current) clearInterval(pollRef.current);
+              pollRef.current = null;
+              setStatus({ text: job.error || `Job ${job.status}.`, tone: 'err' });
+            } else {
+              const pct = Math.round(Math.max(0, Math.min(1, Number(job.progress ?? 0))) * 100);
+              setStatus({ text: `${job.stage || 'Running'} · ${pct}%`, tone: 'ok' });
+            }
+          } catch {
+            // transient poll miss
+          }
+        }, 1200);
+      } else {
+        setStatus({
+          text: res.message || `Job ${res.job_id ?? ''} status: ${res.status}`,
+          tone: res.accepted ? 'ok' : 'warn'
+        });
+      }
     } catch (e) {
       setStatus({ text: e instanceof Error ? e.message : 'Remix request failed.', tone: 'err' });
     } finally {

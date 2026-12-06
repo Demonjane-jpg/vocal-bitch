@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Headphones, Mic, Square } from 'lucide-react';
+import { AlertTriangle, Headphones, Mic, Sparkles, Square, SlidersHorizontal } from 'lucide-react';
 import type { WidgetProps } from '../workspace/widgetRegistry';
-import type { EngineTelemetryPayload } from '../../shared/ipcTypes';
+import type { DeviceListResponse, EngineTelemetryPayload } from '../../shared/ipcTypes';
 import { projectStore } from '../stores/projectStore';
 import { telemetryStore } from '../stores/telemetryStore';
 import { workspaceStore } from '../stores/workspaceStore';
@@ -18,11 +18,25 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId 
   const [telemetry, setTelemetry] = useState<EngineTelemetryPayload>(() => telemetryStore.get());
   const [status, setStatus] = useState<StatusMsg | null>(null);
   const [busy, setBusy] = useState(false);
+  const [checkingGain, setCheckingGain] = useState(false);
+  const [enhancingTake, setEnhancingTake] = useState(false);
+  const [autoLevelTake, setAutoLevelTake] = useState(true);
+  const [micNativeSr, setMicNativeSr] = useState<number | null>(null);
+  const [micName, setMicName] = useState<string>('');
+  const [lastTakeInfo, setLastTakeInfo] = useState<{
+    trackId: number;
+    clipId: number;
+    sourceId: string;
+    narrowband: boolean;
+    quiet: boolean;
+  } | null>(null);
   const [waveWidth, setWaveWidth] = useState(360);
 
   const waveCanvasRef = useRef<HTMLCanvasElement>(null);
   const waveWrapRef = useRef<HTMLDivElement>(null);
   const pendingRef = useRef(false);
+  const gainCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gainPeakRef = useRef(0);
   const colorsRef = useRef({ record: '#C92466', accent: '#7B3AC8' });
 
   useEffect(() => {
@@ -36,9 +50,30 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId 
     };
     readColors();
     const unsubProj = projectStore.subscribe(setProjSnap);
-    const unsubTel = telemetryStore.subscribe(setTelemetry);
+    const unsubTel = telemetryStore.subscribe((t) => {
+      setTelemetry(t);
+      const pk = Math.max(0, Number.isFinite(t.inputPeakL) ? t.inputPeakL : 0, Number.isFinite(t.inputPeakR) ? t.inputPeakR : 0);
+      if (pk > gainPeakRef.current) gainPeakRef.current = pk;
+    });
     const unsubWs = workspaceStore.subscribe(readColors);
+    let cancelled = false;
+    window.vbApi
+      ?.engineCall('device.list', { api: 'wasapi_shared' })
+      .then((res) => {
+        if (cancelled) return;
+        const data = res as DeviceListResponse;
+        const defIn = Array.isArray(data?.inputs)
+          ? data.inputs.find((d) => d.isDefault) ?? data.inputs[0]
+          : undefined;
+        if (defIn) {
+          setMicName(defIn.name || '');
+          setMicNativeSr(defIn.nativeSampleRate && defIn.nativeSampleRate > 0 ? defIn.nativeSampleRate : null);
+        }
+      })
+      .catch(() => undefined);
     return () => {
+      cancelled = true;
+      if (gainCheckTimerRef.current) clearTimeout(gainCheckTimerRef.current);
       unsubProj();
       unsubTel();
       unsubWs();
@@ -126,8 +161,22 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId 
     try {
       if (isRecActive) {
         if (projectStore.getActiveRecording()) {
-          const outcome = await projectStore.stopAndCommitRecording();
+          const outcome = await projectStore.stopAndCommitRecording({ autoLevelQuietTake: autoLevelTake });
           if (outcome.committed) {
+            const isNarrow =
+              typeof outcome.detectedBandwidthHz === 'number' &&
+              outcome.detectedBandwidthHz > 400 &&
+              outcome.detectedBandwidthHz <= 10500;
+            const isQuiet = typeof outcome.peakDb === 'number' && outcome.peakDb < -22;
+            if (outcome.trackId && outcome.clipId && outcome.sourceId) {
+              setLastTakeInfo({
+                trackId: outcome.trackId,
+                clipId: outcome.clipId,
+                sourceId: outcome.sourceId,
+                narrowband: isNarrow,
+                quiet: isQuiet
+              });
+            }
             setStatus({
               text: outcome.message || 'Saved recorded take.',
               tone: (outcome.droppedFrames ?? 0) > 0 ? 'warning' : 'success'
@@ -193,6 +242,113 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId 
     } finally {
       pendingRef.current = false;
       setBusy(false);
+    }
+  };
+
+  const runAutoGainCheck = () => {
+    if (!armedTrack || checkingGain || isRecActive) return;
+    const trackId = armedTrack.id;
+    const prevGainDb = Number.isFinite(armedTrack.inputGainDb) ? armedTrack.inputGainDb : 0;
+    gainPeakRef.current = 0;
+    setCheckingGain(true);
+    setStatus({ text: 'Sing or speak normally for 2.2 seconds to calibrate input gain...', tone: 'warning' });
+    if (gainCheckTimerRef.current) clearTimeout(gainCheckTimerRef.current);
+    gainCheckTimerRef.current = setTimeout(() => {
+      setCheckingGain(false);
+      const measured = gainPeakRef.current;
+      if (measured < 5e-4) {
+        setStatus({
+          text: 'Soundcheck heard near silence — check microphone mute switch or Windows mic volume.',
+          tone: 'error'
+        });
+        return;
+      }
+      const measuredDb = 20 * Math.log10(measured);
+      const rawMicDb = measuredDb - prevGainDb;
+      const targetPeakDb = -9.0; // Studio vocal headroom sweet spot
+      const recommended = Math.round(Math.max(-12, Math.min(24, targetPeakDb - rawMicDb)) * 2) / 2;
+      projectStore.pushUndoCheckpoint();
+      projectStore.updateTrack(trackId, { inputGainDb: recommended }, false);
+      setStatus({
+        text: `Auto-Gain set to ${recommended >= 0 ? '+' : ''}${recommended.toFixed(1)} dB (raw mic peak ${rawMicDb.toFixed(1)} dBFS -> target -9 dBFS).`,
+        tone: 'success'
+      });
+    }, 2200);
+  };
+
+  const enhanceLastTake = async () => {
+    if (!window.vbApi || !lastTakeInfo || enhancingTake) return;
+    const snap = projectStore.getSnapshot();
+    const tr = snap.project.tracks.find((t) => t.id === lastTakeInfo.trackId);
+    const clip = tr?.clips.find((c) => c.id === lastTakeInfo.clipId);
+    const asset = clip ? snap.project.assets[clip.sourceId] : undefined;
+    if (!tr || !clip || !asset?.absolutePath) return;
+
+    setEnhancingTake(true);
+    setStatus({ text: 'Restoring & leveling take to 48 kHz studio quality...', tone: 'warning' });
+    try {
+      const target = window.vbApi.prepareDerivedAudioPath
+        ? await window.vbApi.prepareDerivedAudioPath(snap.projectDir, 'renders', `${tr.name}_ai_restored`, 'wav')
+        : await window.vbApi.prepareRecordingPath(snap.projectDir, `${tr.name}_ai_restored`);
+
+      let outPath = target.filePath;
+      let label = 'Studio Enhanced';
+      let note = '';
+      try {
+        const aiRes = (await window.vbApi.aiRequest('POST', '/audio/enhance-vocal', {
+          input_wav_path: asset.absolutePath,
+          output_path: target.filePath,
+          mode: 'auto',
+          strength: 0.78,
+          denoise: true
+        })) as { accepted?: boolean; output_path?: string; backend?: string; note?: string };
+        if (aiRes?.accepted && aiRes.output_path) {
+          outPath = aiRes.output_path;
+          label = aiRes.backend?.includes('lavasr') ? 'AI Restored 48k' : 'Studio Enhanced';
+          note = aiRes.note || '';
+        } else {
+          throw new Error('Fallback to C++ enhancer');
+        }
+      } catch {
+        const cppRes = (await window.vbApi.engineCall('audio.enhanceVocal', {
+          inputPath: asset.absolutePath,
+          outputPath: target.filePath,
+          strength: 0.78,
+          cleanStrength: 0.52,
+          restoreAir: true
+        })) as { outputPath?: string; outputPeakDb?: number; outputBandwidthHz?: number };
+        outPath = cppRes?.outputPath || target.filePath;
+        note = `Enhanced via C++ DSP (peak ${(cppRes?.outputPeakDb ?? -2).toFixed(1)} dBFS, bw ${Math.round(cppRes?.outputBandwidthHz ?? 12000)} Hz).`;
+      }
+
+      const loaded = (await window.vbApi.engineCall('audio.loadSource', {
+        sourceId: target.sourceId,
+        filePath: outPath
+      })) as { frameCount?: number; originalSampleRate?: number };
+      const freshSr = projectStore.getSnapshot().project.sampleRate || 48000;
+      projectStore.updateClip(tr.id, clip.id, { muted: true }, true);
+      projectStore.addAssetAndClip(
+        tr.id,
+        {
+          sourceId: target.sourceId,
+          name: `${clip.name} (${label})`,
+          relativePath: target.relativePath,
+          absolutePath: outPath,
+          sampleRate: freshSr,
+          originalSampleRate: loaded?.originalSampleRate || 48000,
+          frameCount: Math.max(1, Math.round(loaded?.frameCount || asset.frameCount)),
+          isOriginalRecording: false,
+          createdAt: new Date().toISOString()
+        },
+        clip.timelineStartSamples,
+        `${clip.name} (${label})`
+      );
+      setLastTakeInfo(null);
+      setStatus({ text: note || `${label} ready (original dry take muted & untouched).`, tone: 'success' });
+    } catch (e) {
+      setStatus({ text: e instanceof Error ? e.message : 'Vocal restoration failed.', tone: 'error' });
+    } finally {
+      setEnhancingTake(false);
     }
   };
 
@@ -354,39 +510,117 @@ export const RecordWidget: React.FC<WidgetProps> = ({ complexity, linkedTrackId 
             </label>
 
             {armedTrack && (
-              <button
-                className={`vb-btn ${armedTrack.monitorInput ? 'vb-btn-primary' : ''}`}
-                onClick={() =>
-                  projectStore.updateTrack(armedTrack.id, { monitorInput: !armedTrack.monitorInput }, false)
-                }
-                title="Dry software input monitoring (never alters dry recording)"
-              >
-                <Headphones size={13} />
-                {armedTrack.monitorInput ? 'Monitor On' : 'Monitor Off'}
-              </button>
+              <>
+                <button
+                  className={`vb-btn ${armedTrack.monitorInput ? 'vb-btn-primary' : ''}`}
+                  onClick={() =>
+                    projectStore.updateTrack(armedTrack.id, { monitorInput: !armedTrack.monitorInput }, false)
+                  }
+                  title="Software input monitoring (saved WAV in audio/originals/ always stays pure dry)"
+                >
+                  <Headphones size={13} />
+                  {armedTrack.monitorInput ? 'Monitor On' : 'Monitor Off'}
+                </button>
+                {armedTrack.monitorInput && (
+                  <button
+                    className={`vb-btn ${armedTrack.monitorProcessed ? 'vb-btn-primary' : ''}`}
+                    style={{ fontSize: 11, padding: '3px 7px' }}
+                    onClick={() =>
+                      projectStore.updateTrack(
+                        armedTrack.id,
+                        { monitorProcessed: !armedTrack.monitorProcessed },
+                        false
+                      )
+                    }
+                    title="Hear track EQ/compression/reverb live in headphones while still recording a clean dry WAV"
+                  >
+                    {armedTrack.monitorProcessed ? 'FX Mon' : 'Dry Mon'}
+                  </button>
+                )}
+              </>
             )}
           </div>
+
+          {armedTrack && (
+            <div
+              style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11 }}
+              title="Digital input gain boosts quiet mics during tracking (keep peaks around -12 to -6 dBFS)."
+            >
+              <span style={{ color: 'var(--vb-text-secondary)' }}>Mic Gain:</span>
+              <input
+                type="range"
+                min={-12}
+                max={24}
+                step={0.5}
+                value={inputGainDb}
+                onPointerDown={() => projectStore.pushUndoCheckpoint()}
+                onChange={(e) =>
+                  projectStore.updateTrack(armedTrack.id, { inputGainDb: Number(e.target.value) }, false)
+                }
+                style={{ flex: '1 1 80px', minWidth: 70 }}
+              />
+              <span style={{ fontVariantNumeric: 'tabular-nums', minWidth: 44 }}>
+                {inputGainDb >= 0 ? `+${inputGainDb.toFixed(1)}` : inputGainDb.toFixed(1)} dB
+              </span>
+              <button
+                className="vb-btn"
+                style={{ fontSize: 10.5, padding: '2px 7px' }}
+                disabled={checkingGain || isRecActive}
+                onClick={runAutoGainCheck}
+                title="Listen for 2 seconds while you sing/speak and auto-set mic gain to -9 dBFS peak"
+              >
+                <SlidersHorizontal size={11} /> {checkingGain ? 'Listening...' : 'Auto-Gain'}
+              </button>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, color: 'var(--vb-text-secondary)' }}>
+                <input
+                  type="checkbox"
+                  checked={autoLevelTake}
+                  onChange={(e) => setAutoLevelTake(e.target.checked)}
+                />
+                Auto-level take
+              </label>
+            </div>
+          )}
+
+          {micNativeSr !== null && micNativeSr <= 24000 && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: 10.5,
+                color: 'var(--vb-warning)',
+                background: 'rgba(217, 130, 43, 0.10)',
+                border: '1px solid var(--vb-warning)',
+                borderRadius: 7,
+                padding: '4px 6px'
+              }}
+            >
+              <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+              <span>
+                {micName || 'Active mic'} is native <strong>{micNativeSr} Hz</strong> (muffled &gt;
+                {Math.round(micNativeSr / 2000)} kHz). Use <strong>AI Restore 48k</strong> after recording to restore clarity.
+              </span>
+            </div>
+          )}
         </>
       )}
 
-      {complexity === 'advanced' && armedTrack && (
-        <div
-          style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}
-          title="Digital input trim is applied to the recorded WAV — keep peaks below 0 dBFS to avoid clipping."
-        >
-          <span>Input Gain (baked into WAV):</span>
-          <input
-            type="range"
-            min={-24}
-            max={24}
-            step={0.5}
-            value={inputGainDb}
-            onPointerDown={() => projectStore.pushUndoCheckpoint()}
-            onChange={(e) =>
-              projectStore.updateTrack(armedTrack.id, { inputGainDb: Number(e.target.value) }, false)
-            }
-          />
-          <span style={{ fontVariantNumeric: 'tabular-nums' }}>{inputGainDb.toFixed(1)} dB</span>
+      {lastTakeInfo && !isRecActive && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <button
+            className="vb-btn vb-btn-primary"
+            style={{ fontSize: 11, padding: '3px 9px' }}
+            disabled={enhancingTake}
+            onClick={() => void enhanceLastTake()}
+          >
+            <Sparkles size={12} />{' '}
+            {enhancingTake
+              ? 'Restoring 48 kHz...'
+              : lastTakeInfo.narrowband
+              ? 'AI Restore 48k (Fix Muffled Mic)'
+              : 'AI Enhance Last Take'}
+          </button>
         </div>
       )}
 

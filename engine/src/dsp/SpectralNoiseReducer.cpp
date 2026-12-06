@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <numeric>
 #include <vector>
 
 namespace vb {
@@ -13,7 +14,7 @@ namespace vb {
 namespace {
 
 size_t sanitizeFftSize(size_t requested) noexcept {
-    if (requested < 64) return 1024;
+    if (requested < 64) return 2048;
     if (requested > 16384) return 16384;
     if (isPowerOfTwo(requested)) return requested;
     size_t p = 64;
@@ -78,7 +79,6 @@ NoiseProfile SpectralNoiseReducer::captureNoiseProfile(
     const size_t hop = std::max<size_t>(1, safeFft / 4);
     const auto win = makePeriodicHannWindow(safeFft);
     std::vector<std::complex<double>> frame(safeFft);
-    // Accumulate RMS power across every channel individually (avoids -3 dB stereo cancellation & -1.05 dB Rayleigh bias).
     std::vector<double> sumPow(numBins, 0.0);
     size_t totalChannelFrames = 0;
 
@@ -107,6 +107,93 @@ NoiseProfile SpectralNoiseReducer::captureNoiseProfile(
     return prof;
 }
 
+NoiseProfile SpectralNoiseReducer::autoCaptureNoiseProfile(
+    const AudioBuffer& buffer,
+    size_t fftSize
+) {
+    const size_t safeFft = sanitizeFftSize(fftSize);
+    NoiseProfile prof;
+    prof.sampleRate = clampSampleRate(buffer.sampleRate);
+    prof.fftSize = safeFft;
+    const size_t numBins = safeFft / 2 + 1;
+    prof.magnitudeBins.assign(numBins, 0.0f);
+
+    if (!buffer.isValid()) return prof;
+    const size_t nFrames = buffer.validFrameCount();
+    if (nFrames < safeFft) return prof;
+
+    const size_t hop = std::max<size_t>(1, safeFft / 2);
+    struct FrameRef {
+        size_t pos = 0;
+        double energy = 0.0;
+    };
+    std::vector<FrameRef> refs;
+    refs.reserve((nFrames - safeFft) / hop + 1);
+
+    for (size_t pos = 0; pos + safeFft <= nFrames; pos += hop) {
+        double e = 0.0;
+        for (size_t i = 0; i < safeFft; ++i) {
+            double m = 0.0;
+            for (uint32_t c = 0; c < buffer.channels; ++c) {
+                m += static_cast<double>(sanitizeSample(buffer.samples[(pos + i) * buffer.channels + c]));
+            }
+            m /= static_cast<double>(buffer.channels);
+            e += m * m;
+        }
+        refs.push_back(FrameRef{ pos, e / static_cast<double>(safeFft) });
+    }
+    if (refs.empty()) return prof;
+
+    // Exclude purely digital dead-zero padding frames (> -110 dBFS) when real room tone exists.
+    std::vector<FrameRef> nonZero;
+    nonZero.reserve(refs.size());
+    for (const auto& r : refs) {
+        if (r.energy > 1e-11) nonZero.push_back(r);
+    }
+    auto& pool = nonZero.size() >= 4 ? nonZero : refs;
+    std::sort(pool.begin(), pool.end(), [](const FrameRef& a, const FrameRef& b) noexcept {
+        return a.energy < b.energy;
+    });
+
+    // Guard against continuously sung recordings with zero pauses: cap profile selection to quietest 12%
+    // and scale slightly conservative so vocal formants are never hollowed out.
+    const size_t pickCount = std::clamp<size_t>(pool.size() * 12 / 100, 1, std::min<size_t>(pool.size(), 96));
+    const double medianEnergy = pool[pool.size() / 2].energy;
+    const double quietEnergy = pool[pickCount - 1].energy;
+    const double pauseRatio = (medianEnergy > 1e-15) ? (quietEnergy / medianEnergy) : 1.0;
+    // If even the quietest frames are within ~8 dB of median vocal energy, dampen estimate to avoid voice eating.
+    const double conservativeScale = (pauseRatio > 0.16) ? 0.50 : 1.0;
+
+    const auto win = makePeriodicHannWindow(safeFft);
+    std::vector<std::complex<double>> frame(safeFft);
+    std::vector<double> sumPow(numBins, 0.0);
+    size_t count = 0;
+
+    for (size_t idx = 0; idx < pickCount; ++idx) {
+        const size_t pos = pool[idx].pos;
+        for (uint32_t ch = 0; ch < buffer.channels; ++ch) {
+            for (size_t i = 0; i < safeFft; ++i) {
+                const double s = static_cast<double>(sanitizeSample(buffer.samples[(pos + i) * buffer.channels + ch]));
+                frame[i] = std::complex<double>(s * win[i], 0.0);
+            }
+            fftRadix2(frame, false);
+            for (size_t k = 0; k < numBins; ++k) {
+                sumPow[k] += frame[k].real() * frame[k].real() + frame[k].imag() * frame[k].imag();
+            }
+            ++count;
+        }
+    }
+
+    if (count > 0) {
+        for (size_t k = 0; k < numBins; ++k) {
+            prof.magnitudeBins[k] = static_cast<float>(
+                std::sqrt(sumPow[k] / static_cast<double>(count)) * conservativeScale
+            );
+        }
+    }
+    return prof;
+}
+
 DenoiseResult SpectralNoiseReducer::reduceNoise(
     const AudioBuffer& input,
     const NoiseProfile& profile,
@@ -119,13 +206,13 @@ DenoiseResult SpectralNoiseReducer::reduceNoise(
 
     const size_t nFrames = input.validFrameCount();
     const uint32_t sr = clampSampleRate(input.sampleRate);
-    const size_t fftSize = sanitizeFftSize(profile.fftSize > 0 ? profile.fftSize : 1024);
+    const size_t fftSize = sanitizeFftSize(profile.fftSize > 0 ? profile.fftSize : 2048);
     // 75% overlap with periodic Hann window yields exact COLA sum(w^2) == 1.5 everywhere.
     const size_t hop = std::max<size_t>(1, fftSize / 4);
     const size_t numBins = fftSize / 2 + 1;
     const auto win = makePeriodicHannWindow(fftSize);
-    const float alpha = clampFinite(strength, 0.0f, 1.0f, 0.7f) * 2.2f;
-    const float floorGain = dbToLinear(clampFinite(floorDb, -60.0f, 0.0f, -24.0f));
+    const double safeStrength = static_cast<double>(clampFinite(strength, 0.0f, 1.0f, 0.65f));
+    const double floorGain = static_cast<double>(dbToLinear(clampFinite(floorDb, -60.0f, 0.0f, -24.0f)));
 
     // Resample profile magnitude bins if sample rates differ (or fftSize was rounded).
     std::vector<double> noiseMagBins(numBins, 0.0);
@@ -166,7 +253,6 @@ DenoiseResult SpectralNoiseReducer::reduceNoise(
     }
 
     if (removeDcAndRumble) {
-        // One rumble HPF per channel so multichannel buffers (>2 ch) are all filtered cleanly.
         std::vector<BiquadFilter> rumbleFilters(working.channels);
         for (auto& flt : rumbleFilters) {
             flt.prepare(sr);
@@ -186,7 +272,6 @@ DenoiseResult SpectralNoiseReducer::reduceNoise(
     out.frameCount = nFrames;
     out.samples.assign(nFrames * working.channels, 0.0f);
 
-    // Pad left by (fftSize - hop) and right past end aligned to hop so EVERY real sample has full 4-frame COLA coverage.
     const size_t padLeft = fftSize - hop;
     const size_t rem = (padLeft + nFrames + fftSize) % hop;
     const size_t padRight = fftSize + ((hop - rem) % hop);
@@ -195,11 +280,20 @@ DenoiseResult SpectralNoiseReducer::reduceNoise(
     std::vector<std::complex<double>> spec(fftSize);
     std::vector<double> normAccum(paddedFrames, 0.0);
     std::vector<double> chAccum(paddedFrames, 0.0);
+    std::vector<double> sigPowBuf(numBins, 0.0);
+    std::vector<double> prevCleanPow(numBins, 0.0);
+    std::vector<double> rawGain(numBins, 1.0);
+    std::vector<double> freqSmoothGain(numBins, 1.0);
     std::vector<double> smoothGain(numBins, 1.0);
+
+    // Ephraim-Malah decision-directed a priori SNR weight (eliminates isolated random chirps).
+    constexpr double kAlphaDD = 0.92;
+    const double overSub = 0.6 + 1.65 * safeStrength;
 
     for (uint32_t ch = 0; ch < working.channels; ++ch) {
         std::fill(chAccum.begin(), chAccum.end(), 0.0);
         if (ch == 0) std::fill(normAccum.begin(), normAccum.end(), 0.0);
+        std::fill(prevCleanPow.begin(), prevCleanPow.end(), 0.0);
         std::fill(smoothGain.begin(), smoothGain.end(), 1.0);
 
         for (size_t start = 0; start + fftSize <= paddedFrames; start += hop) {
@@ -217,18 +311,44 @@ DenoiseResult SpectralNoiseReducer::reduceNoise(
                 const double re = spec[k].real();
                 const double im = spec[k].imag();
                 const double sigPow = re * re + im * im;
+                sigPowBuf[k] = sigPow;
+
                 const double noiseMag = noiseMagBins[k];
-                const double noisePow = static_cast<double>(alpha) * noiseMag * noiseMag;
-                double targetGain = 1.0;
-                if (sigPow > 1e-18 && noisePow > 0.0) {
-                    targetGain = std::max(static_cast<double>(floorGain), (sigPow - noisePow) / sigPow);
-                } else if (noisePow > 0.0) {
-                    targetGain = static_cast<double>(floorGain);
+                const double baseNoisePow = noiseMag * noiseMag;
+                if (baseNoisePow <= 1e-22 || safeStrength <= 1e-6) {
+                    rawGain[k] = 1.0;
+                    continue;
                 }
-                // Temporal attack/release gain smoothing reduces musical-noise chirping.
-                const double coeff = (targetGain > smoothGain[k]) ? 0.35 : 0.65;
-                smoothGain[k] = coeff * smoothGain[k] + (1.0 - coeff) * targetGain;
+
+                const double effNoisePow = baseNoisePow * overSub;
+                const double postSnr = std::min(sigPow / effNoisePow, 1.0e6);
+                const double prevSnr = std::min(prevCleanPow[k] / effNoisePow, 1.0e6);
+                const double priorSnr = std::max(
+                    1e-4,
+                    kAlphaDD * prevSnr + (1.0 - kAlphaDD) * std::max(postSnr - 1.0, 0.0)
+                );
+
+                // Smooth MMSE-LSA-inspired parametric Wiener suppression curve.
+                const double wiener = priorSnr / (priorSnr + 1.0);
+                // Blend softly toward floorGain by safeStrength so partial strengths stay super natural.
+                const double gClamped = std::max(floorGain, wiener);
+                rawGain[k] = (1.0 - safeStrength) * 1.0 + safeStrength * gClamped;
+            }
+
+            // 3-bin frequency gain smoothing eliminates metallic "musical noise" sparkles between harmonics.
+            freqSmoothGain[0] = rawGain[0];
+            if (numBins > 1) freqSmoothGain[numBins - 1] = rawGain[numBins - 1];
+            for (size_t k = 1; k + 1 < numBins; ++k) {
+                freqSmoothGain[k] = 0.20 * rawGain[k - 1] + 0.60 * rawGain[k] + 0.20 * rawGain[k + 1];
+            }
+
+            for (size_t k = 0; k < numBins; ++k) {
+                // Fast attack preserves consonant & breath transients; smooth release avoids chatter.
+                const double target = freqSmoothGain[k];
+                const double coeff = (target > smoothGain[k]) ? 0.25 : 0.72;
+                smoothGain[k] = coeff * smoothGain[k] + (1.0 - coeff) * target;
                 const double g = smoothGain[k];
+                prevCleanPow[k] = (g * g) * sigPowBuf[k];
                 spec[k] *= g;
                 if (k > 0 && k < numBins - 1) {
                     spec[fftSize - k] *= g;
@@ -314,15 +434,94 @@ ClipAnalysisMetrics SpectralNoiseReducer::analyzeMetrics(
     const size_t win = std::max<size_t>(64, sr / 20);
     size_t silentWins = 0;
     size_t totalWins = 0;
+    std::vector<double> winRmsSq;
     for (size_t off = 0; off < mono.size(); off += win) {
         const size_t end = std::min(mono.size(), off + win);
         double wSq = 0.0;
         for (size_t i = off; i < end; ++i) wSq += static_cast<double>(mono[i]) * mono[i];
-        const float wRmsDb = linearToDb(static_cast<float>(std::sqrt(wSq / static_cast<double>(end - off))));
+        const double meanSq = wSq / static_cast<double>(end - off);
+        winRmsSq.push_back(meanSq);
+        const float wRmsDb = linearToDb(static_cast<float>(std::sqrt(meanSq)));
         if (wRmsDb < -55.0f) ++silentWins;
         ++totalWins;
     }
     m.silenceRatio = totalWins > 0 ? static_cast<float>(silentWins) / static_cast<float>(totalWins) : 0.0f;
+
+    // Active RMS = RMS across the loudest 40% of 50 ms windows (robust even on takes with long silent gaps).
+    if (!winRmsSq.empty()) {
+        std::sort(winRmsSq.begin(), winRmsSq.end());
+        const size_t startActive = (winRmsSq.size() * 60) / 100;
+        double activeSum = 0.0;
+        size_t activeN = 0;
+        for (size_t i = startActive; i < winRmsSq.size(); ++i) {
+            activeSum += winRmsSq[i];
+            ++activeN;
+        }
+        m.activeRmsDb = (activeN > 0)
+            ? linearToDb(static_cast<float>(std::sqrt(activeSum / static_cast<double>(activeN))))
+            : m.rmsDb;
+    } else {
+        m.activeRmsDb = m.rmsDb;
+    }
+
+    // Spectral band ratios & effective bandwidth rolloff (catches 16 kHz narrowband headset mics!).
+    constexpr size_t kSpecFft = 2048;
+    if (mono.size() >= kSpecFft) {
+        const size_t numBins = kSpecFft / 2 + 1;
+        const auto hWin = makePeriodicHannWindow(kSpecFft);
+        std::vector<std::complex<double>> spec(kSpecFft);
+        std::vector<double> avgPow(numBins, 0.0);
+        const size_t maxFrames = 64;
+        const size_t step = std::max<size_t>(kSpecFft / 2, (mono.size() - kSpecFft) / maxFrames);
+        size_t count = 0;
+        for (size_t off = 0; off + kSpecFft <= mono.size(); off += step) {
+            for (size_t i = 0; i < kSpecFft; ++i) {
+                spec[i] = std::complex<double>(static_cast<double>(mono[off + i]) * hWin[i], 0.0);
+            }
+            fftRadix2(spec, false);
+            for (size_t k = 0; k < numBins; ++k) {
+                avgPow[k] += spec[k].real() * spec[k].real() + spec[k].imag() * spec[k].imag();
+            }
+            ++count;
+        }
+        if (count > 0) {
+            double totalVoicePow = 0.0;
+            double mudPow = 0.0;
+            double presPow = 0.0;
+            double airPow = 0.0;
+            double peakBinPow = 0.0;
+            const double hzPerBin = static_cast<double>(sr) / static_cast<double>(kSpecFft);
+            for (size_t k = 1; k < numBins; ++k) {
+                const double p = avgPow[k] / static_cast<double>(count);
+                avgPow[k] = p;
+                const double hz = static_cast<double>(k) * hzPerBin;
+                if (hz >= 80.0 && hz <= 20000.0) {
+                    totalVoicePow += p;
+                    if (p > peakBinPow) peakBinPow = p;
+                }
+                if (hz >= 80.0 && hz < 300.0) mudPow += p;
+                else if (hz >= 2500.0 && hz < 7000.0) presPow += p;
+                else if (hz >= 8000.0 && hz <= 20000.0) airPow += p;
+            }
+            if (totalVoicePow > 1e-20) {
+                m.mudEnergyRatio = static_cast<float>(mudPow / totalVoicePow);
+                m.presenceEnergyRatio = static_cast<float>(presPow / totalVoicePow);
+                m.airEnergyRatio = static_cast<float>(airPow / totalVoicePow);
+            }
+            // Highest frequency whose spectral power stays within 65 dB of peak voice bin.
+            const double bwThresh = peakBinPow * 3.16227766e-7; // -65 dB
+            float bwHz = 0.0f;
+            if (peakBinPow > 1e-18) {
+                for (size_t k = numBins - 1; k >= 1; --k) {
+                    if (avgPow[k] >= bwThresh) {
+                        bwHz = static_cast<float>(static_cast<double>(k) * hzPerBin);
+                        break;
+                    }
+                }
+            }
+            m.detectedBandwidthHz = bwHz;
+        }
+    }
     return m;
 }
 

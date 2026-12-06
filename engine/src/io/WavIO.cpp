@@ -101,7 +101,7 @@ bool resampleStereoLoop(
         outRate,
         ma_resample_algorithm_linear
     );
-    rcfg.linear.lpfOrder = 4;
+    rcfg.linear.lpfOrder = MA_MAX_FILTER_ORDER;
 
     MaResamplerGuard rg;
     if (ma_resampler_init(&rcfg, nullptr, &rg.resampler) != MA_SUCCESS) {

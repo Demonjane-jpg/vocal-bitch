@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, RefreshCw, Wrench } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, RefreshCw, Wrench } from 'lucide-react';
 import type { AudioApiType, DeviceListResponse, DeviceTestResponse } from '../../shared/ipcTypes';
 import type { WidgetProps } from '../workspace/widgetRegistry';
 import { projectStore } from '../stores/projectStore';
@@ -138,11 +138,41 @@ export const AudioDeviceWidget: React.FC<WidgetProps> = ({ complexity }) => {
         <select className="vb-select" value={inputId} onChange={(e) => setInputId(e.target.value)}>
           {(devices?.inputs ?? []).map((d) => (
             <option key={d.id} value={d.id}>
-              {d.name} {d.isDefault ? '(Default)' : ''}
+              {d.name}
+              {d.nativeSampleRate ? ` [${Math.round(d.nativeSampleRate / 1000)} kHz]` : ''}
+              {d.isDefault ? ' (Default)' : ''}
             </option>
           ))}
           {(devices?.inputs.length ?? 0) === 0 && <option value="">No input devices found</option>}
         </select>
+        {(() => {
+          const selIn = devices?.inputs.find((d) => d.id === inputId);
+          if (selIn && selIn.nativeSampleRate && selIn.nativeSampleRate > 0 && selIn.nativeSampleRate <= 24000) {
+            return (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 5,
+                  padding: '5px 7px',
+                  borderRadius: 8,
+                  background: 'rgba(217, 130, 43, 0.14)',
+                  border: '1px solid var(--vb-warning)',
+                  fontSize: 11,
+                  color: 'var(--vb-text-primary)'
+                }}
+              >
+                <AlertTriangle size={13} style={{ color: 'var(--vb-warning)', flexShrink: 0, marginTop: 1 }} />
+                <span>
+                  This mic runs natively at <strong>{selIn.nativeSampleRate} Hz</strong> (caps highs at{' '}
+                  {Math.round(selIn.nativeSampleRate / 2000)} kHz — typical of wireless headset chat mode). Switch to a
+                  48 kHz mic if available, or click <strong>AI Restore 48k</strong> after recording to rebuild crisp top end!
+                </span>
+              </div>
+            );
+          }
+          return null;
+        })()}
       </label>
 
       <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
@@ -150,7 +180,9 @@ export const AudioDeviceWidget: React.FC<WidgetProps> = ({ complexity }) => {
         <select className="vb-select" value={outputId} onChange={(e) => setOutputId(e.target.value)}>
           {(devices?.outputs ?? []).map((d) => (
             <option key={d.id} value={d.id}>
-              {d.name} {d.isDefault ? '(Default)' : ''}
+              {d.name}
+              {d.nativeSampleRate ? ` [${Math.round(d.nativeSampleRate / 1000)} kHz]` : ''}
+              {d.isDefault ? ' (Default)' : ''}
             </option>
           ))}
           {(devices?.outputs.length ?? 0) === 0 && <option value="">No output devices found</option>}

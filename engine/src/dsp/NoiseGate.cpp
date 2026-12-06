@@ -8,13 +8,16 @@ namespace vb {
 
 void NoiseGate::prepare(uint32_t sampleRate) noexcept {
     sampleRate_ = clampSampleRate(sampleRate);
+    sidechainHpf_.prepare(sampleRate_);
+    sidechainHpf_.configure(BiquadType::HighPass, 85.0, 0.0, kInvSqrt2D);
     reset();
 }
 
 void NoiseGate::reset() noexcept {
     env_ = 0.0f;
-    currentGain_ = dbToLinear(clampFinite(params_.rangeDb, -96.0f, 0.0f, -40.0f));
+    currentGain_ = dbToLinear(clampFinite(params_.rangeDb, -96.0f, 0.0f, -24.0f));
     holdSamplesRemaining_ = 0;
+    sidechainHpf_.reset();
 }
 
 void NoiseGate::setParams(const NoiseGateParams& params) noexcept {
@@ -46,7 +49,11 @@ void NoiseGate::processBlock(float* interleavedStereo, size_t frameCount) noexce
     for (size_t i = 0; i < frameCount; ++i) {
         const float l = sanitizeSample(interleavedStereo[i * 2 + 0]);
         const float r = sanitizeSample(interleavedStereo[i * 2 + 1]);
-        const float level = std::max(std::abs(l), std::abs(r));
+        // High-pass the detector sidechain at 85 Hz so desk bumps / HVAC rumble never trigger false gate openings.
+        float scL = l;
+        float scR = r;
+        sidechainHpf_.processStereo(scL, scR);
+        const float level = std::max(std::abs(scL), std::abs(scR));
 
         const float dCoeff = (level > env_) ? detAtk : detRel;
         env_ = sanitizeSample(dCoeff * env_ + (1.0f - dCoeff) * level);

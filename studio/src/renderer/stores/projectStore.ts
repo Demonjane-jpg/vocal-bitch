@@ -54,6 +54,19 @@ export interface StemTrackInsert {
 
 type ProjectListener = (snap: ProjectStoreSnapshot) => void;
 
+export interface StopRecordingOutcome {
+  committed: boolean;
+  message?: string;
+  droppedFrames?: number;
+  peakDb?: number;
+  activeRmsDb?: number;
+  detectedBandwidthHz?: number;
+  autoGainAppliedDb?: number;
+  trackId?: number;
+  clipId?: number;
+  sourceId?: string;
+}
+
 export class ProjectStore {
   private project: ProjectData;
   private savedProjectRef: ProjectData;
@@ -62,7 +75,7 @@ export class ProjectStore {
   private selectedTrackId: number | null = 1;
   private selectedClipId: number | null = null;
   private activeRecording: ActiveRecordingSession | null = null;
-  private stopInFlight: Promise<{ committed: boolean; message?: string; droppedFrames?: number }> | null = null;
+  private stopInFlight: Promise<StopRecordingOutcome> | null = null;
   private undoStack: ProjectData[] = [];
   private redoStack: ProjectData[] = [];
   private listeners = new Set<ProjectListener>();
@@ -268,13 +281,10 @@ export class ProjectStore {
    * Stops playback AND commits any active recorded WAV take into the project atomically
    * so stopping from Transport, AppShell Stop All, MinimizeShelf, or Space never loses a take.
    */
-  public async stopAndCommitRecording(): Promise<{
-    committed: boolean;
-    message?: string;
-    droppedFrames?: number;
-  }> {
+  public async stopAndCommitRecording(opts?: { autoLevelQuietTake?: boolean }): Promise<StopRecordingOutcome> {
     if (this.stopInFlight) return this.stopInFlight;
-    const run = async () => {
+    const autoLevel = opts?.autoLevelQuietTake !== false;
+    const run = async (): Promise<StopRecordingOutcome> => {
       const api = typeof window !== 'undefined' ? window.vbApi : undefined;
       if (!api) {
         this.setActiveRecording(null);
@@ -329,20 +339,79 @@ export class ProjectStore {
           rejected: false,
           notes: ''
         };
+        // Non-destructively measure loudness & bandwidth (leaves audio/originals/ WAV untouched!).
+        let peakDb: number | undefined;
+        let activeRmsDb: number | undefined;
+        let detectedBandwidthHz: number | undefined;
+        let autoGainAppliedDb = 0;
+        try {
+          const m = (await api.engineCall('audio.analyzeClipMetrics', {
+            sourceId: meta.sourceId,
+            startSample: 0,
+            endSample: -1
+          })) as {
+            peakDb?: number;
+            rmsDb?: number;
+            activeRmsDb?: number;
+            clippingSamples?: number;
+            noiseFloorDb?: number;
+            silenceRatio?: number;
+            detectedBandwidthHz?: number;
+            mudEnergyRatio?: number;
+          } | null;
+          if (m && typeof m.peakDb === 'number' && Number.isFinite(m.peakDb)) {
+            peakDb = m.peakDb;
+            activeRmsDb = typeof m.activeRmsDb === 'number' && Number.isFinite(m.activeRmsDb) ? m.activeRmsDb : m.rmsDb;
+            detectedBandwidthHz =
+              typeof m.detectedBandwidthHz === 'number' && Number.isFinite(m.detectedBandwidthHz)
+                ? m.detectedBandwidthHz
+                : undefined;
+            take.metrics = {
+              peakDb: m.peakDb,
+              rmsDb: Number.isFinite(m.rmsDb) ? m.rmsDb! : m.peakDb,
+              activeRmsDb,
+              clippingSamples: Number.isFinite(m.clippingSamples) ? m.clippingSamples! : 0,
+              noiseFloorDb: Number.isFinite(m.noiseFloorDb) ? m.noiseFloorDb! : -90,
+              silenceRatio: Number.isFinite(m.silenceRatio) ? m.silenceRatio! : 0,
+              detectedBandwidthHz,
+              mudEnergyRatio: m.mudEnergyRatio
+            };
+            // Auto-level whisper-quiet mics (< -18 dBFS peak) via non-destructive clip gainDb targeting -6 dBFS peak.
+            if (autoLevel && peakDb > -72 && peakDb < -16) {
+              autoGainAppliedDb = Math.round(Math.min(24, Math.max(0, -6 - peakDb)) * 2) / 2;
+            }
+          }
+        } catch {
+          // Non-fatal if metrics call unsupported in mocks
+        }
+
         const targetTrack =
           this.project.tracks.find((t) => t.id === meta.trackId) ??
           this.project.tracks.find((t) => t.armed && !t.isReference) ??
           this.project.tracks.find((t) => !t.isReference);
 
+        let committedClipId = 0;
         if (targetTrack) {
-          this.addRecordedTake(targetTrack.id, asset, take, meta.takeName);
+          committedClipId = this.addRecordedTake(targetTrack.id, asset, take, meta.takeName, autoGainAppliedDb);
         }
 
+        const lvlNote = autoGainAppliedDb > 0.5 ? ` · Auto-leveled +${autoGainAppliedDb.toFixed(1)} dB (non-destructive)` : '';
         const warn =
           dropped > 0
-            ? `Saved ${meta.takeName} (${(frames / sr).toFixed(2)}s) — WARNING: ${dropped} audio frames dropped.`
-            : `Saved ${meta.takeName} (${(frames / sr).toFixed(2)}s).`;
-        return { committed: true, droppedFrames: dropped, message: warn };
+            ? `Saved ${meta.takeName} (${(frames / sr).toFixed(2)}s)${lvlNote} — WARNING: ${dropped} audio frames dropped.`
+            : `Saved ${meta.takeName} (${(frames / sr).toFixed(2)}s)${lvlNote}.`;
+        return {
+          committed: true,
+          droppedFrames: dropped,
+          message: warn,
+          peakDb,
+          activeRmsDb,
+          detectedBandwidthHz,
+          autoGainAppliedDb,
+          trackId: targetTrack?.id,
+          clipId: committedClipId || undefined,
+          sourceId: meta.sourceId
+        };
       } catch (err) {
         try {
           await api.engineCall('transport.stop');
@@ -481,9 +550,11 @@ export class ProjectStore {
     trackId: number,
     asset: AudioAsset,
     take: VocalTake,
-    clipName?: string
+    clipName?: string,
+    initialGainDb = 0
   ): number {
     let newClipId = 0;
+    const safeGain = Number.isFinite(initialGainDb) ? Math.max(-24, Math.min(24, initialGainDb)) : 0;
     this.mutate(
       true,
       (p) => {
@@ -496,7 +567,7 @@ export class ProjectStore {
           sourceOffsetSamples: 0,
           timelineStartSamples: Math.max(0, Math.round(take.startSample)),
           durationSamples: Math.max(0, Math.round(asset.frameCount)),
-          gainDb: 0,
+          gainDb: safeGain,
           fadeInSamples: 0,
           fadeOutSamples: 0,
           fadeCurve: 'equal_power',

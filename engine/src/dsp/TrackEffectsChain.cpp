@@ -41,8 +41,9 @@ void TrackEffectsChain::processBlock(float* interleavedStereo, size_t frameCount
     gainReductionDbOut = 0.0f;
     if (params_.bypassAll || !interleavedStereo || frameCount == 0) return;
 
-    gate_.processBlock(interleavedStereo, frameCount);
+    // Run corrective EQ (HPF / de-mud) BEFORE the gate so mic rumble/plosives stop false-triggering dynamics.
     eq_.processBlock(interleavedStereo, frameCount);
+    gate_.processBlock(interleavedStereo, frameCount);
     deEsser_.processBlock(interleavedStereo, frameCount);
     compressor_.processBlock(interleavedStereo, frameCount);
     gainReductionDbOut = compressor_.lastGainReductionDb();

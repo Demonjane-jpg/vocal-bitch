@@ -19,6 +19,7 @@ add_library(vb_engine_core STATIC
     src/dsp/StereoDelay.cpp
     src/dsp/AlgorithmicReverb.cpp
     src/dsp/SpectralNoiseReducer.cpp
+    src/dsp/VocalEnhancer.cpp
     src/dsp/TrackEffectsChain.cpp
     src/dsp/MasteringChain.cpp
     src/dsp/SongAnalyzer.cpp
